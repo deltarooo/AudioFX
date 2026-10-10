@@ -1,0 +1,7 @@
+[workspace]
+members = ["dsp", "app", "step2", "probe"]
+resolver = "2"
+
+[profile.release]
+opt-level = 3
+panic = "abort"

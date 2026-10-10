@@ -1,0 +1,16 @@
+[package]
+name = "micfx"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+micfx_dsp = { path = "../dsp" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+
+[target.'cfg(windows)'.dependencies]
+wasapi = "0.19"
+tray-icon = "0.21"
+winreg = "0.55"
+windows = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_System_Threading", "Win32_Security", "Win32_System_Time", "Win32_System_Com"] }

@@ -1,0 +1,84 @@
+// no console window when started by double click
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
+mod cable;
+mod engine;
+mod install;
+mod state;
+mod system;
+mod ui;
+
+use std::sync::atomic::Ordering;
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let flag = |name: &str| args.iter().any(|a| a == name);
+    let value = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
+
+    if flag("--uninstall") {
+        std::process::exit(install::uninstall(flag("--silent")));
+    }
+    if flag("--install") || install::is_setup_file() {
+        std::process::exit(install::install(flag("--silent"), flag("--autostart")));
+    }
+
+    let found = cable::installed() && !flag("--pretend-no-cable");
+
+    // for scripts and for testing over ssh, where a dialog would never be seen
+    if flag("--check") {
+        println!("cable: {}", if found { "installed" } else { "missing" });
+        std::process::exit(if found { 0 } else { 2 });
+    }
+    if !found {
+        cable::ask_to_install();
+        std::process::exit(2);
+    }
+
+    if !flag("--headless") && !system::first_instance() {
+        return;
+    }
+
+    let mut settings = state::Settings::load();
+    // the switch shows what Windows will really do, the installer or the user may have changed it
+    settings.autostart = system::autostart_enabled();
+    if let Some(input) = value("--input") {
+        settings.input = input;
+    }
+    let shared = engine::Shared::new(settings);
+    engine::start(shared.clone());
+
+    // runs the audio without a window and prints levels, for testing over ssh
+    if let Some(seconds) = value("--headless").and_then(|s| s.parse::<u64>().ok()) {
+        for _ in 0..seconds * 2 {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            let (i, o) = (engine::Shared::take_peak(&shared.in_peak), engine::Shared::take_peak(&shared.out_peak));
+            println!("in {:6.1} dB  out {:6.1} dB  {}", micfx_dsp::to_db(i), micfx_dsp::to_db(o), shared.status.lock().unwrap());
+        }
+        shared.quit.store(true, Ordering::Relaxed);
+        return;
+    }
+
+    let hidden = flag("--hidden");
+    let options = eframe::NativeOptions {
+        viewport: eframe::egui::ViewportBuilder::default()
+            .with_title("Mic FX")
+            .with_inner_size([1140.0, 820.0])
+            .with_min_inner_size([940.0, 560.0])
+            .with_icon(std::sync::Arc::new({
+                let (rgba, size) = system::icon_rgba();
+                eframe::egui::IconData { rgba, width: size, height: size }
+            }))
+            .with_visible(!hidden),
+        ..Default::default()
+    };
+    let for_ui = shared.clone();
+    let _ = eframe::run_native(
+        "Mic FX",
+        options,
+        Box::new(move |cc| {
+            system::start_tray();
+            Ok(Box::new(ui::App::new(cc, for_ui)))
+        }),
+    );
+    shared.quit.store(true, Ordering::Relaxed);
+}

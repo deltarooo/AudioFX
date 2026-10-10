@@ -1,0 +1,132 @@
+use micfx_dsp::{db, to_db, Chain, Params};
+
+const SR: f32 = 48000.0;
+
+fn sine(freq: f32, amp_db: f32, seconds: f32) -> Vec<f32> {
+    (0..(SR * seconds) as usize).map(|i| db(amp_db) * (2.0 * std::f32::consts::PI * freq * i as f32 / SR).sin()).collect()
+}
+
+fn peak_db(x: &[f32]) -> f32 {
+    to_db(x.iter().fold(0.0f32, |m, v| m.max(v.abs())))
+}
+
+// level of a steady sine as its peak, taken from the RMS so it does not depend on where
+// the samples happen to land on the wave
+fn sine_db(x: &[f32]) -> f32 {
+    to_db((x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32).sqrt() * std::f32::consts::SQRT_2)
+}
+
+fn bypass() -> Params {
+    Params { gate_on: false, eq_on: false, comp_on: false, limit_on: false, deess_on: false, denoise_on: false, ..Params::default() }
+}
+
+fn run(p: &Params, mut x: Vec<f32>) -> Vec<f32> {
+    let mut chain = Chain::new(p);
+    for block in x.chunks_mut(480) {
+        chain.process(block);
+    }
+    x
+}
+
+fn tail(x: &[f32]) -> &[f32] {
+    &x[x.len() / 2..]
+}
+
+#[test]
+fn everything_off_is_transparent() {
+    for freq in [100.0, 1000.0, 5000.0, 12000.0] {
+        let out = run(&bypass(), sine(freq, -14.0, 1.0));
+        assert!((sine_db(tail(&out)) + 14.0).abs() < 0.15, "{freq} Hz came out at {}", sine_db(tail(&out)));
+    }
+}
+
+#[test]
+fn gain_is_exact_up_to_40_db() {
+    let out = run(&Params { gain: 40.0, ..bypass() }, sine(1000.0, -60.0, 0.5));
+    assert!((peak_db(tail(&out)) + 20.0).abs() < 0.1);
+}
+
+#[test]
+fn eq_matches_the_linux_measurement() {
+    // measured on the running Linux chain: low cut 100, body +6
+    let p = Params { eq_on: true, eq_lowcut: 100.0, eq_body: 6.0, ..bypass() };
+    for (freq, want) in [(60.0, -4.0), (100.0, 2.5), (150.0, 3.7), (200.0, 2.8), (320.0, 0.8), (800.0, 0.0)] {
+        let got = sine_db(tail(&run(&p, sine(freq, -20.0, 1.0)))) + 20.0;
+        // the Linux number at 60 Hz sits on the steep part of the low cut and was read off a coarse spectrum
+        assert!((got - want).abs() < if freq < 80.0 { 0.7 } else { 0.4 }, "{freq} Hz: {got:.2} dB, Linux measured {want}");
+    }
+}
+
+#[test]
+fn compressor_follows_threshold_and_ratio() {
+    let p = Params { comp_on: true, comp_threshold: -20.0, comp_ratio: 4.0, comp_makeup: 0.0, ..bypass() };
+    // RMS detector: a sine at -8 dB peak is about -11 dB RMS, 9 dB over the threshold
+    let got = peak_db(tail(&run(&p, sine(1000.0, -8.0, 2.0))));
+    let want = -8.0 - 9.0 * 0.75;
+    assert!((got - want).abs() < 1.0, "got {got:.1}, expected about {want:.1}");
+    let quiet = peak_db(tail(&run(&p, sine(1000.0, -40.0, 2.0))));
+    assert!((quiet + 40.0).abs() < 0.2);
+}
+
+#[test]
+fn limiter_never_exceeds_the_ceiling() {
+    let p = Params { limit_on: true, limit_ceiling: -3.0, gain: 20.0, ..bypass() };
+    let mut x = sine(440.0, -14.0, 1.0);
+    // sudden full-scale burst after silence, the hard case
+    for s in x.iter_mut().take(4800) {
+        *s = 0.0;
+    }
+    let out = run(&p, x);
+    assert!(peak_db(&out) <= -3.0 + 0.01, "peak {}", peak_db(&out));
+    assert!(peak_db(tail(&out)) > -3.5);
+    let below = run(&Params { gain: 0.0, ..p }, sine(440.0, -14.0, 1.0));
+    assert!((peak_db(tail(&below)) + 14.0).abs() < 0.1);
+}
+
+#[test]
+fn gate_closes_and_opens() {
+    let p = Params { gate_on: true, gate_threshold: -40.0, ..bypass() };
+    assert!(peak_db(tail(&run(&p, sine(1000.0, -60.0, 2.0)))) < -100.0);
+    assert!((peak_db(tail(&run(&p, sine(1000.0, -20.0, 2.0)))) + 20.0).abs() < 0.1);
+}
+
+#[test]
+fn deesser_only_touches_highs() {
+    let off = Params { deess_on: false, deess_freq: 5000.0, ..bypass() };
+    let on = Params { deess_on: true, deess_threshold: -30.0, ..off.clone() };
+    for (freq, linux) in [(300.0, 0.0), (1000.0, 0.0), (7000.0, -5.3), (10000.0, -8.2)] {
+        let flat = sine_db(tail(&run(&off, sine(freq, -14.0, 1.0)))) + 14.0;
+        assert!(flat.abs() < 0.2, "off at {freq}: {flat}");
+        let cut = sine_db(tail(&run(&on, sine(freq, -14.0, 1.0)))) + 14.0;
+        println!("de-esser {freq} Hz: {cut:.1} dB (Linux measured {linux})");
+        if freq < 2000.0 {
+            assert!(cut.abs() < 0.3);
+        } else {
+            assert!(cut < -3.0);
+        }
+    }
+}
+
+#[test]
+fn denoiser_runs_and_reports_its_delay() {
+    let p = Params { denoise_on: true, denoise_strength: 0.0, ..bypass() };
+    let chain = Chain::new(&p);
+    assert_eq!(chain.latency(), 480 + 240);
+    let out = run(&p, sine(300.0, -20.0, 1.0));
+    assert!(out.iter().all(|v| v.is_finite()));
+}
+
+// printed next to numbers measured on the Linux chain, see the project notes
+#[test]
+fn table_for_comparison_with_linux() {
+    let levels = [-30.0, -20.0, -14.0, -8.0, -3.0];
+    let cases = [
+        ("c4", Params { comp_on: true, comp_threshold: -20.0, comp_ratio: 4.0, comp_makeup: 0.0, ..bypass() }),
+        ("c8m", Params { comp_on: true, comp_threshold: -28.0, comp_ratio: 6.0, comp_makeup: 7.0, ..bypass() }),
+        ("gate", Params { gate_on: true, gate_threshold: -25.0, ..bypass() }),
+    ];
+    for (name, p) in cases {
+        let row: Vec<String> = levels.iter().map(|&l| format!("{:.1}", sine_db(tail(&run(&p, sine(1000.0, l, 2.0)))))).collect();
+        println!("rust  {name:<5} [{}]", row.join(", "));
+    }
+}
