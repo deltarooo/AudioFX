@@ -49,7 +49,7 @@ mod imp {
     static TRAY: OnceLock<usize> = OnceLock::new();
 
     fn window() -> Option<HWND> {
-        unsafe { FindWindowW(None, w!("Mic FX")).ok() }
+        unsafe { FindWindowW(None, w!("AudioFX")).ok() }
     }
 
     pub fn show_window() {
@@ -73,10 +73,10 @@ mod imp {
         true
     }
 
-    /// False when Mic FX is already running, after bringing that one to the front.
+    /// False when AudioFX is already running, after bringing that one to the front.
     pub fn first_instance() -> bool {
         unsafe {
-            let _ = CreateMutexW(None, true, w!("MicFX-single-instance"));
+            let _ = CreateMutexW(None, true, w!("AudioFX-single-instance"));
             if GetLastError() == ERROR_ALREADY_EXISTS {
                 show_window();
                 return false;
@@ -101,14 +101,14 @@ mod imp {
     pub fn set_autostart_for(exe: &Path, on: bool) {
         let Ok((key, _)) = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER).create_subkey(RUN_KEY) else { return };
         if on {
-            let _ = key.set_value("MicFX", &format!("\"{}\" --hidden", exe.display()));
+            let _ = key.set_value("AudioFX", &format!("\"{}\" --hidden", exe.display()));
         } else {
-            let _ = key.delete_value("MicFX");
+            let _ = key.delete_value("AudioFX");
         }
     }
 
     pub fn autostart_enabled() -> bool {
-        winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER).open_subkey(RUN_KEY).and_then(|k| k.get_value::<String, _>("MicFX")).is_ok()
+        winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER).open_subkey(RUN_KEY).and_then(|k| k.get_value::<String, _>("AudioFX")).is_ok()
     }
 
     pub fn open_folder(path: &Path) {
@@ -127,7 +127,7 @@ mod imp {
     /// Has to be called on the thread that runs the window.
     pub fn start_tray() {
         let menu = Menu::new();
-        let open = MenuItem::new("Open Mic FX", true, None);
+        let open = MenuItem::new("Open AudioFX", true, None);
         let quit = MenuItem::new("Quit", true, None);
         let _ = menu.append_items(&[&open, &quit]);
         let quit_id = quit.id().clone();
@@ -142,7 +142,7 @@ mod imp {
                 show_window();
             }
         }));
-        let tray: Option<TrayIcon> = TrayIconBuilder::new().with_tooltip("Mic FX").with_icon(icon()).with_menu(Box::new(menu)).with_menu_on_left_click(false).build().ok();
+        let tray: Option<TrayIcon> = TrayIconBuilder::new().with_tooltip("AudioFX").with_icon(icon()).with_menu(Box::new(menu)).with_menu_on_left_click(false).build().ok();
         if let Some(tray) = tray {
             // it has to stay alive for as long as the program runs
             let _ = TRAY.set(Box::into_raw(Box::new(tray)) as usize);

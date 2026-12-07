@@ -37,6 +37,7 @@ pub struct App {
     takes: Vec<Take>,
     inputs: Vec<String>,
     outputs: Vec<String>,
+    window_apps: Vec<String>,
     devices_at: Instant,
     in_db: f32,
     out_db: f32,
@@ -62,6 +63,7 @@ impl App {
             takes: state::load_takes(),
             inputs: engine::inputs(),
             outputs: engine::outputs(),
+            window_apps: window_apps(),
             devices_at: Instant::now(),
             in_db: -120.0,
             out_db: -120.0,
@@ -91,6 +93,7 @@ impl App {
             self.devices_at = Instant::now();
             self.inputs = engine::inputs();
             self.outputs = engine::outputs();
+            self.window_apps = window_apps();
         }
         if let Some(take) = self.shared.take_done.lock().unwrap().take() {
             self.takes.insert(0, take);
@@ -113,13 +116,17 @@ impl App {
             }
             return;
         }
-        if self.settings.params != before.params && self.settings.preset == before.preset {
+        // a mic switch brings its own preset along, that is not an edit
+        if self.settings.params != before.params && self.settings.preset == before.preset && self.settings.input == before.input {
             self.settings.preset.clear();
         }
         *self.shared.settings.lock().unwrap() = self.settings.clone();
         self.shared.version.fetch_add(1, Ordering::Release);
         if self.settings.autostart != before.autostart {
             crate::system::set_autostart(self.settings.autostart);
+        }
+        if self.settings.share_button != before.share_button {
+            set_share_button(self.settings.share_button);
         }
         self.last_save = Instant::now();
     }
@@ -160,6 +167,8 @@ impl eframe::App for App {
                         self.takes_section(ui);
                         ui.add_space(22.0);
                         self.headphones_section(ui);
+                        ui.add_space(22.0);
+                        self.music_section(ui);
                     });
                 });
                 ui.add_space(16.0);
@@ -168,6 +177,12 @@ impl eframe::App for App {
                 ui.horizontal(|ui| {
                     dot(ui, if self.shared.running.load(Ordering::Relaxed) { ACCENT } else { FAINT });
                     ui.label(RichText::new(self.shared.status.lock().unwrap().clone()).color(MUTED).size(12.5));
+                    for problem in [self.shared.speaker_status.lock().unwrap().clone(), share_problem(), music_problem()] {
+                        if !problem.is_empty() {
+                            ui.add_space(10.0);
+                            ui.label(RichText::new(problem).color(HOT).size(12.5));
+                        }
+                    }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.label(RichText::new("In Discord or OBS, choose \"CABLE Output\" as your microphone").color(MUTED).size(12.5));
                     });
@@ -182,23 +197,98 @@ impl eframe::App for App {
 impl App {
     fn header(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Mic FX").size(24.0).strong().color(TEXT));
+            ui.label(RichText::new("AudioFX").size(24.0).strong().color(TEXT));
             ui.add_space(10.0);
             dot(ui, if self.shared.running.load(Ordering::Relaxed) { ACCENT } else { FAINT });
             ui.add_space(6.0);
-            let shown = if self.settings.input.is_empty() { "System default microphone".to_string() } else { self.settings.input.clone() };
-            egui::ComboBox::from_id_salt("input").width(340.0).selected_text(RichText::new(shown).color(TEXT)).show_ui(ui, |ui| {
-                ui.selectable_value(&mut self.settings.input, String::new(), "System default microphone");
+            let mut pick = self.settings.input.clone();
+            let shown = if pick.is_empty() { "System default microphone".to_string() } else { pick.clone() };
+            egui::ComboBox::from_id_salt("input").width(300.0).selected_text(RichText::new(shown).color(TEXT)).show_ui(ui, |ui| {
+                ui.selectable_value(&mut pick, String::new(), "System default microphone");
                 for name in self.inputs.clone() {
-                    ui.selectable_value(&mut self.settings.input, name.clone(), name);
+                    ui.selectable_value(&mut pick, name.clone(), name);
                 }
             });
+            if pick != self.settings.input {
+                self.settings.switch_mic(&pick);
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 toggle(ui, &mut self.settings.enabled, true);
                 ui.add_space(8.0);
                 ui.label(RichText::new(if self.settings.enabled { "Processing" } else { "Off" }).color(MUTED));
+                ui.add_space(18.0);
+                self.speaker_picker(ui);
+                if let Some(app) = sharing() {
+                    ui.add_space(12.0);
+                    if share_pill(ui, &app) {
+                        stop_sharing();
+                    }
+                }
             });
         });
+        if !self.settings.mics.is_empty() {
+            ui.add_space(10.0);
+            self.mic_buttons(ui);
+        }
+    }
+
+    /// One button per mic, so switching is one click. Each keeps its own preset.
+    fn mic_buttons(&mut self, ui: &mut Ui) {
+        let mut switch = None;
+        let mut remove = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+            for name in self.settings.mics.clone() {
+                let active = name == self.settings.input;
+                let connected = name.is_empty() || self.inputs.contains(&name);
+                let (clicked, removed) = mic_button(ui, &short_name(&name), &self.settings.mic_preset(&name), active, connected);
+                if removed {
+                    remove = Some(name);
+                } else if clicked && !active {
+                    switch = Some(name);
+                }
+            }
+        });
+        if let Some(name) = switch {
+            self.settings.switch_mic(&name);
+        }
+        if let Some(name) = remove {
+            self.settings.remove_mic(&name);
+        }
+    }
+
+    /// The main speaker becomes the Windows default, ticked extras play the same sound.
+    fn speaker_picker(&mut self, ui: &mut Ui) {
+        let main = self.settings.main_output().to_string();
+        let extras = self.settings.outputs.len().saturating_sub(1);
+        let mut shown = if main.is_empty() { "Pick a speaker".to_string() } else { short_name(&main) };
+        if extras > 0 {
+            shown = format!("{shown}  +{extras}");
+        }
+        let mut outputs = self.settings.outputs.clone();
+        egui::ComboBox::from_id_salt("speakers").width(250.0).selected_text(RichText::new(shown).color(TEXT)).show_ui(ui, |ui| {
+            ui.set_min_width(320.0);
+            ui.label(RichText::new("PLAYS EVERYTHING").size(11.0).strong().color(MUTED));
+            for name in &self.outputs {
+                if ui.selectable_label(*name == main, short_name(name)).clicked() {
+                    outputs.retain(|o| o != name);
+                    outputs.insert(0, name.clone());
+                }
+            }
+            ui.add_space(6.0);
+            ui.label(RichText::new("ALSO PLAYS ON").size(11.0).strong().color(MUTED));
+            for name in self.outputs.iter().filter(|n| **n != main) {
+                let mut on = outputs.contains(name);
+                if ui.checkbox(&mut on, short_name(name)).changed() {
+                    if on {
+                        outputs.push(name.clone());
+                    } else {
+                        outputs.retain(|o| o != name);
+                    }
+                }
+            }
+        });
+        self.settings.outputs = outputs;
     }
 
     fn presets_section(&mut self, ui: &mut Ui) {
@@ -488,9 +578,9 @@ impl App {
                         ui.set_width(96.0);
                         ui.label(RichText::new("Output").size(14.0).color(TEXT));
                     });
-                    let shown = if s.monitor_output.is_empty() { "System default output".to_string() } else { s.monitor_output.clone() };
+                    let shown = if s.monitor_output.is_empty() { "Main speaker".to_string() } else { s.monitor_output.clone() };
                     egui::ComboBox::from_id_salt("monitor").width(ui.available_width() - 8.0).selected_text(shown).show_ui(ui, |ui| {
-                        ui.selectable_value(&mut s.monitor_output, String::new(), "System default output");
+                        ui.selectable_value(&mut s.monitor_output, String::new(), "Main speaker");
                         for name in self.outputs.clone() {
                             ui.selectable_value(&mut s.monitor_output, name.clone(), name);
                         }
@@ -500,9 +590,164 @@ impl App {
             ui.add_space(6.0);
             ui.label(RichText::new("Only changes what you hear. Discord, OBS and recordings are not affected.").size(12.5).color(MUTED));
             stage_gap(ui);
+            setting_row(ui, "Share an app", "Mouse back button on a window puts its sound on your mic", &mut s.share_button);
+            stage_gap(ui);
             setting_row(ui, "Start with Windows", "Runs in the tray, ready when you are", &mut s.autostart);
         });
     }
+
+    /// Apps on the list play into the music device, AudioFX plays that on the main speaker.
+    fn music_section(&mut self, ui: &mut Ui) {
+        section_title(ui, "MUSIC", None);
+        ui.add_space(10.0);
+        card(ui, |ui| {
+            let s = &mut self.settings;
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.set_width(96.0);
+                    ui.label(RichText::new("Channel").size(14.0).color(TEXT));
+                });
+                let main = s.main_output().to_string();
+                let shown = if s.music_device.is_empty() { "Off".to_string() } else { s.music_device.clone() };
+                egui::ComboBox::from_id_salt("music").width(ui.available_width() - 8.0).selected_text(shown).show_ui(ui, |ui| {
+                    ui.selectable_value(&mut s.music_device, String::new(), "Off");
+                    for name in self.outputs.iter().filter(|n| **n != main) {
+                        ui.selectable_value(&mut s.music_device, name.clone(), name);
+                    }
+                });
+            });
+            ui.add_space(6.0);
+            ui.label(RichText::new("Pick an output nothing else uses. The apps below play into it, you still hear them on your main speaker.").size(12.5).color(MUTED));
+            if s.music_device.is_empty() {
+                return;
+            }
+            stage_gap(ui);
+            let mut remove = None;
+            for app in &s.music_apps {
+                ui.horizontal(|ui| {
+                    dot(ui, ACCENT);
+                    ui.label(RichText::new(app).size(14.0).color(TEXT));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if link(ui, "Remove", HOT) {
+                            remove = Some(app.clone());
+                        }
+                    });
+                });
+            }
+            if let Some(app) = remove {
+                s.music_apps.retain(|a| *a != app);
+            }
+            let mut add = None;
+            egui::ComboBox::from_id_salt("music_add").width(ui.available_width() - 8.0).selected_text(RichText::new("Add an app...").color(MUTED)).show_ui(ui, |ui| {
+                for app in self.window_apps.iter().filter(|a| !s.music_apps.iter().any(|m| m.eq_ignore_ascii_case(a))) {
+                    if ui.selectable_label(false, app).clicked() {
+                        add = Some(app.clone());
+                    }
+                }
+            });
+            if let Some(app) = add {
+                s.music_apps.push(app);
+            }
+            ui.add_space(6.0);
+            ui.label(RichText::new(format!("In OBS, record \"{}\" as Music.", short_name(&s.music_device))).size(12.5).color(MUTED));
+        });
+    }
+}
+
+#[cfg(windows)]
+fn sharing() -> Option<String> {
+    crate::share::current()
+}
+#[cfg(windows)]
+fn share_problem() -> String {
+    crate::share::problem()
+}
+#[cfg(windows)]
+fn stop_sharing() {
+    crate::share::stop()
+}
+#[cfg(windows)]
+fn set_share_button(on: bool) {
+    crate::share::set_button(on)
+}
+#[cfg(windows)]
+fn window_apps() -> Vec<String> {
+    crate::music::window_apps()
+}
+#[cfg(windows)]
+fn music_problem() -> String {
+    crate::music::problem()
+}
+#[cfg(not(windows))]
+fn window_apps() -> Vec<String> {
+    Vec::new()
+}
+#[cfg(not(windows))]
+fn music_problem() -> String {
+    String::new()
+}
+#[cfg(not(windows))]
+fn sharing() -> Option<String> {
+    None
+}
+#[cfg(not(windows))]
+fn share_problem() -> String {
+    String::new()
+}
+#[cfg(not(windows))]
+fn stop_sharing() {}
+#[cfg(not(windows))]
+fn set_share_button(_on: bool) {}
+
+/// "Arctis Nova Pro Wireless" for "Headphones (Arctis Nova Pro Wireless)".
+fn short_name(name: &str) -> String {
+    if name.is_empty() {
+        return "System default".into();
+    }
+    if let Some(driver) = name.strip_prefix("ASIO: ") {
+        return driver.to_string();
+    }
+    match (name.find('('), name.rfind(')')) {
+        (Some(open), Some(close)) if close > open + 1 => name[open + 1..close].to_string(),
+        _ => name.to_string(),
+    }
+}
+
+/// Returns (clicked, remove clicked).
+fn mic_button(ui: &mut Ui, name: &str, preset: &str, active: bool, connected: bool) -> (bool, bool) {
+    let title = FontId::proportional(14.0);
+    let width = ui.fonts(|f| f.layout_no_wrap(name.to_string(), title.clone(), TEXT).size().x).max(90.0) + 52.0;
+    let (rect, response) = ui.allocate_exact_size(vec2(width, 48.0), Sense::click());
+    let painter = ui.painter();
+    let fill = if active { Color32::from_rgb(40, 34, 22) } else if response.hovered() { CARD_HOVER } else { CARD };
+    painter.rect(rect, CornerRadius::same(RADIUS), fill, Stroke::new(if active { 1.5f32 } else { 1.0 }, if active { ACCENT } else { LINE }), StrokeKind::Inside);
+    let fade = if connected { 1.0 } else { 0.45 };
+    painter.circle_filled(rect.left_center() + vec2(16.0, 0.0), 4.0, if active { ACCENT } else { FAINT });
+    painter.text(rect.min + vec2(28.0, 8.0), Align2::LEFT_TOP, name, title, TEXT.gamma_multiply(fade));
+    let under = if connected { preset.to_string() } else { format!("{preset} \u{00B7} not connected") };
+    painter.text(rect.min + vec2(28.0, 27.0), Align2::LEFT_TOP, under, FontId::proportional(12.0), if active { ACCENT } else { MUTED });
+    let mut removed = false;
+    if !active && response.hovered() {
+        let x = Rect::from_center_size(rect.right_top() + vec2(-12.0, 12.0), Vec2::splat(16.0));
+        let over = ui.rect_contains_pointer(x);
+        let (c, ink) = (x.center(), Stroke::new(1.5f32, if over { HOT } else { MUTED }));
+        painter.line_segment([c + vec2(-3.5, -3.5), c + vec2(3.5, 3.5)], ink);
+        painter.line_segment([c + vec2(-3.5, 3.5), c + vec2(3.5, -3.5)], ink);
+        removed = over && response.clicked();
+    }
+    (response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && !removed, removed)
+}
+
+/// The red "Sharing Spotify" pill in the header. True when Stop was clicked.
+fn share_pill(ui: &mut Ui, app: &str) -> bool {
+    let text = format!("Sharing {app}   Stop");
+    let width = ui.fonts(|f| f.layout_no_wrap(text.clone(), FontId::proportional(13.0), TEXT).size().x) + 34.0;
+    let (rect, response) = ui.allocate_exact_size(vec2(width, 30.0), Sense::click());
+    let fill = if response.hovered() { Color32::from_rgb(120, 36, 32) } else { Color32::from_rgb(92, 30, 28) };
+    ui.painter().rect(rect, CornerRadius::same(15), fill, Stroke::new(1.0f32, HOT), StrokeKind::Inside);
+    ui.painter().circle_filled(rect.left_center() + vec2(14.0, 0.0), 4.0, HOT);
+    ui.painter().text(rect.left_center() + vec2(24.0, 0.0), Align2::LEFT_CENTER, text, FontId::proportional(13.0), TEXT);
+    response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
 }
 
 fn style(ctx: &egui::Context) {

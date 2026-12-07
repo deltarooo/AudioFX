@@ -1,4 +1,6 @@
 use super::{read_take, Recorder, Shared, CABLE_MIC, CABLE_PLAYBACK};
+use crate::asio::{self, AsioInput};
+use crate::monitor::FastOutput;
 use micfx_dsp::{db, Chain};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -7,6 +9,11 @@ use std::time::Duration;
 use wasapi::*;
 
 type WasapiRes<T> = Result<T, WasapiError>;
+type Res<T> = Result<T, Box<dyn std::error::Error>>;
+
+// an input chosen as "ASIO: <driver name>" is read through that ASIO driver
+const ASIO_PREFIX: &str = "ASIO: ";
+const READ_WAIT: Duration = Duration::from_millis(500);
 
 const RATE: usize = 48000;
 const CH: usize = 2;
@@ -43,10 +50,11 @@ pub fn all_outputs() -> Vec<String> {
 
 /// Microphones, without the cable's own output: feeding that back in would loop.
 pub fn inputs() -> Vec<String> {
-    names(Direction::Capture).into_iter().filter(|n| !n.contains(CABLE_MIC)).collect()
+    let asio = asio::drivers().into_iter().map(|name| format!("{ASIO_PREFIX}{name}"));
+    names(Direction::Capture).into_iter().filter(|n| !n.contains(CABLE_MIC)).chain(asio).collect()
 }
 
-/// Outputs for "hear myself", without the cable.
+/// Speakers and headphones, without the cable.
 pub fn outputs() -> Vec<String> {
     names(Direction::Render).into_iter().filter(|n| !n.contains("VB-Audio")).collect()
 }
@@ -95,39 +103,147 @@ impl Output {
     }
 }
 
-/// One run of the audio path, until a setting changes that needs the devices reopened.
-fn session(shared: &Arc<Shared>) -> WasapiRes<()> {
-    let settings = shared.settings.lock().unwrap().clone();
+/// "Hear myself". Fast when the headphones mix at our rate, the ordinary output otherwise.
+enum Monitor {
+    Fast(FastOutput),
+    Plain(Output),
+}
+
+impl Monitor {
+    fn open(device: &Device) -> Res<Self> {
+        match FastOutput::open(&device.get_id()?, RATE)? {
+            Some(fast) => Ok(Monitor::Fast(fast)),
+            None => Ok(Monitor::Plain(Output::open(device)?)),
+        }
+    }
+
+    /// What the status line says about it.
+    fn label(&self) -> String {
+        match self {
+            Monitor::Fast(fast) => format!(", hear myself every {:.1} ms", fast.period_ms()),
+            Monitor::Plain(_) => ", hear myself every 10 ms".into(),
+        }
+    }
+
+    fn write(&mut self, mono: &[f32], volume: f32) -> Res<()> {
+        match self {
+            Monitor::Fast(fast) => fast.write(mono, volume)?,
+            Monitor::Plain(plain) => plain.write(mono, volume)?,
+        }
+        Ok(())
+    }
+}
+
+/// Where the voice comes from.
+enum Mic {
+    Wasapi { client: AudioClient, event: Handle, capture: AudioCaptureClient, bytes: VecDeque<u8> },
+    Asio(AsioInput),
+}
+
+struct OpenMic {
+    mic: Mic,
+    /// What the status line shows.
+    label: String,
+}
+
+impl Mic {
+    /// None when the only thing to record from is the cable's own output.
+    fn open(input: &str) -> Res<Option<OpenMic>> {
+        if let Some(driver) = input.strip_prefix(ASIO_PREFIX) {
+            let asio = AsioInput::open(driver, RATE)?;
+            let delay = asio.timing.input_latency as f32 * 1000.0 / RATE as f32;
+            let label = format!("{driver}, {} samples, {delay:.1} ms in", asio.timing.buffer);
+            return Ok(Some(OpenMic { mic: Mic::Asio(asio), label }));
+        }
+        // "loopback:<output name>" records what an output plays, for testing without a microphone
+        let (device, loopback) = match input.strip_prefix("loopback:") {
+            Some(name) => (find(Direction::Render, name)?, true),
+            None => (find(Direction::Capture, input)?, false),
+        };
+        let label = device.get_friendlyname()?;
+        if !loopback && label.contains(CABLE_MIC) {
+            return Ok(None);
+        }
+        let mut client = device.get_iaudioclient()?;
+        let (_, min) = client.get_device_period()?;
+        client.initialize_client(&format(), &Direction::Capture, &StreamMode::EventsShared { autoconvert: true, buffer_duration_hns: min })?;
+        let event = client.set_get_eventhandle()?;
+        let capture = client.get_audiocaptureclient()?;
+        Ok(Some(OpenMic { mic: Mic::Wasapi { client, event, capture, bytes: VecDeque::new() }, label }))
+    }
+
+    fn start(&self) -> Res<()> {
+        match self {
+            Mic::Wasapi { client, .. } => client.start_stream()?,
+            Mic::Asio(asio) => asio.forget_waiting(),
+        }
+        Ok(())
+    }
+
+    /// Puts what arrived into `mono`. False when nothing came within the wait.
+    fn read(&mut self, mono: &mut Vec<f32>) -> Res<bool> {
+        mono.clear();
+        match self {
+            Mic::Asio(asio) => Ok(asio.read(mono, READ_WAIT)),
+            Mic::Wasapi { event, capture, bytes, .. } => {
+                if event.wait_for_event(READ_WAIT.as_millis() as u32).is_err() {
+                    return Ok(false);
+                }
+                while capture.get_next_packet_size()?.unwrap_or(0) > 0 {
+                    capture.read_from_device_to_deque(bytes)?;
+                }
+                while bytes.len() >= CH * 4 {
+                    let mut sum = 0.0;
+                    for _ in 0..CH {
+                        let b = [bytes.pop_front().unwrap(), bytes.pop_front().unwrap(), bytes.pop_front().unwrap(), bytes.pop_front().unwrap()];
+                        sum += f32::from_le_bytes(b);
+                    }
+                    mono.push(sum / CH as f32);
+                }
+                Ok(true)
+            }
+        }
+    }
+
+    /// True when the driver wants to be closed and opened again.
+    fn wants_reset(&self) -> bool {
+        match self {
+            Mic::Wasapi { .. } => false,
+            Mic::Asio(asio) => asio.wants_reset(),
+        }
+    }
+}
+
+/// "Hear myself" plays on its own output, or on the main speaker when none is picked.
+fn monitor_target(settings: &crate::state::Settings) -> &str {
+    if settings.monitor_output.is_empty() { settings.main_output() } else { &settings.monitor_output }
+}
+
+/// One run of the audio path, until a setting changes that needs the outputs reopened.
+/// Switching mics only swaps the microphone, so the voice is back within a few blocks.
+fn session(shared: &Arc<Shared>) -> Res<()> {
+    let mut settings = shared.settings.lock().unwrap().clone();
     let seen = shared.version.load(Ordering::Acquire);
 
-    // "loopback:<output name>" records what an output plays, for testing without a microphone
-    let (mic_device, loopback) = match settings.input.strip_prefix("loopback:") {
-        Some(name) => (find(Direction::Render, name)?, true),
-        None => (find(Direction::Capture, &settings.input)?, false),
-    };
-    if !loopback && mic_device.get_friendlyname()?.contains(CABLE_MIC) {
+    let Some(OpenMic { mut mic, mut label }) = Mic::open(&settings.input)? else {
         shared.set_status("No microphone found");
         std::thread::sleep(Duration::from_secs(2));
         return Ok(());
-    }
-    let mut mic = mic_device.get_iaudioclient()?;
-    let (_, min) = mic.get_device_period()?;
-    mic.initialize_client(&format(), &Direction::Capture, &StreamMode::EventsShared { autoconvert: true, buffer_duration_hns: min })?;
-    let event = mic.set_get_eventhandle()?;
-    let capture = mic.get_audiocaptureclient()?;
+    };
 
     let cable = Output::open(&find(Direction::Render, CABLE_PLAYBACK)?)?;
-    let monitor = if settings.monitor { Some(Output::open(&find(Direction::Render, &settings.monitor_output)?)?) } else { None };
+    let mut monitor = if settings.monitor { Some(Monitor::open(&find(Direction::Render, monitor_target(&settings))?)?) } else { None };
     let mut monitor_volume = db(settings.monitor_volume);
 
     let mut chain = Chain::new(&settings.params);
     let mut recorder: Option<Recorder> = None;
-    mic.start_stream()?;
+    mic.start()?;
     shared.running.store(true, Ordering::Relaxed);
-    shared.set_status(format!("Processing {}", mic_device.get_friendlyname()?));
+    let monitor_label = monitor.as_ref().map(Monitor::label).unwrap_or_default();
+    shared.set_status(format!("Processing {label}{monitor_label}"));
 
-    let mut bytes = VecDeque::new();
     let mut mono = Vec::with_capacity(RATE / 50);
+    let mut to_cable = Vec::with_capacity(RATE / 50);
     let mut current = seen;
     loop {
         if shared.quit.load(Ordering::Relaxed) {
@@ -137,33 +253,37 @@ fn session(shared: &Arc<Shared>) -> WasapiRes<()> {
         if now != current {
             current = now;
             let s = shared.settings.lock().unwrap().clone();
-            if !s.enabled || s.input != settings.input || s.monitor != settings.monitor || s.monitor_output != settings.monitor_output {
+            if !s.enabled || s.monitor != settings.monitor || monitor_target(&s) != monitor_target(&settings) {
                 return Ok(());
+            }
+            if s.input != settings.input {
+                // the old mic is closed before the new one opens, ASIO drivers allow only one
+                drop(mic);
+                let Some(next) = Mic::open(&s.input)? else { return Ok(()) };
+                (mic, label) = (next.mic, next.label);
+                mic.start()?;
+                shared.set_status(format!("Processing {label}{monitor_label}"));
             }
             chain.set(&s.params);
             monitor_volume = db(s.monitor_volume);
+            settings = s;
         }
-        if event.wait_for_event(500).is_err() {
+        if mic.wants_reset() {
+            return Ok(());
+        }
+        if !mic.read(&mut mono)? {
             continue;
-        }
-        while capture.get_next_packet_size()?.unwrap_or(0) > 0 {
-            capture.read_from_device_to_deque(&mut bytes)?;
-        }
-        mono.clear();
-        while bytes.len() >= CH * 4 {
-            let mut sum = 0.0;
-            for _ in 0..CH {
-                let b = [bytes.pop_front().unwrap(), bytes.pop_front().unwrap(), bytes.pop_front().unwrap(), bytes.pop_front().unwrap()];
-                sum += f32::from_le_bytes(b);
-            }
-            mono.push(sum / CH as f32);
         }
         Shared::note_peak(&shared.in_peak, mono.iter().fold(0.0f32, |m, v| m.max(v.abs())));
         chain.process(&mut mono);
         Shared::note_peak(&shared.out_peak, mono.iter().fold(0.0f32, |m, v| m.max(v.abs())));
 
-        cable.write(&mono, 1.0)?;
-        if let Some(out) = &monitor {
+        // a shared app goes to the others only: it already plays on the speakers
+        to_cable.clear();
+        to_cable.extend_from_slice(&mono);
+        crate::share::mix_into(&mut to_cable);
+        cable.write(&to_cable, 1.0)?;
+        if let Some(out) = &mut monitor {
             out.write(&mono, monitor_volume)?;
         }
 

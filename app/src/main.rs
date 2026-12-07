@@ -1,9 +1,19 @@
 // no console window when started by double click
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+#[cfg(windows)]
+mod asio;
 mod cable;
 mod engine;
 mod install;
+#[cfg(windows)]
+mod monitor;
+#[cfg(windows)]
+mod music;
+#[cfg(windows)]
+mod share;
+#[cfg(windows)]
+mod speakers;
 mod state;
 mod system;
 mod ui;
@@ -22,6 +32,12 @@ fn main() {
         std::process::exit(install::install(flag("--silent"), flag("--autostart")));
     }
 
+    // the stream overlays' level script reads the music channel through this
+    #[cfg(windows)]
+    if let Some(rate) = value("--music-pcm").and_then(|r| r.parse().ok()) {
+        std::process::exit(music::print_pcm(rate));
+    }
+
     let found = cable::installed() && !flag("--pretend-no-cable");
 
     // for scripts and for testing over ssh, where a dialog would never be seen
@@ -38,21 +54,39 @@ fn main() {
         return;
     }
 
+    state::adopt_old_settings();
     let mut settings = state::Settings::load();
     // the switch shows what Windows will really do, the installer or the user may have changed it
     settings.autostart = system::autostart_enabled();
     if let Some(input) = value("--input") {
         settings.input = input;
     }
+    #[cfg(windows)]
+    {
+        if settings.outputs.is_empty() {
+            settings.outputs.extend(speakers::current_default());
+        }
+        share::set_button(settings.share_button);
+    }
     let shared = engine::Shared::new(settings);
     engine::start(shared.clone());
+    #[cfg(windows)]
+    {
+        speakers::start(shared.clone());
+        music::start(shared.clone());
+        share::start();
+    }
 
     // runs the audio without a window and prints levels, for testing over ssh
     if let Some(seconds) = value("--headless").and_then(|s| s.parse::<u64>().ok()) {
         for _ in 0..seconds * 2 {
             std::thread::sleep(std::time::Duration::from_millis(500));
             let (i, o) = (engine::Shared::take_peak(&shared.in_peak), engine::Shared::take_peak(&shared.out_peak));
-            println!("in {:6.1} dB  out {:6.1} dB  {}", micfx_dsp::to_db(i), micfx_dsp::to_db(o), shared.status.lock().unwrap());
+            #[cfg(windows)]
+            let sharing = format!("  sharing: {}{}", share::current().unwrap_or_else(|| "-".into()), share::problem());
+            #[cfg(not(windows))]
+            let sharing = String::new();
+            println!("in {:6.1} dB  out {:6.1} dB  {}{sharing}", micfx_dsp::to_db(i), micfx_dsp::to_db(o), shared.status.lock().unwrap());
         }
         shared.quit.store(true, Ordering::Relaxed);
         return;
@@ -61,7 +95,7 @@ fn main() {
     let hidden = flag("--hidden");
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
-            .with_title("Mic FX")
+            .with_title("AudioFX")
             .with_inner_size([1140.0, 820.0])
             .with_min_inner_size([940.0, 560.0])
             .with_icon(std::sync::Arc::new({
@@ -73,7 +107,7 @@ fn main() {
     };
     let for_ui = shared.clone();
     let _ = eframe::run_native(
-        "Mic FX",
+        "AudioFX",
         options,
         Box::new(move |cc| {
             system::start_tray();

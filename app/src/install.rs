@@ -1,7 +1,7 @@
-//! Installing and removing Mic FX for the current user. No administrator rights needed:
+//! Installing and removing AudioFX for the current user. No administrator rights needed:
 //! everything goes under the user's own folders and registry.
 //!
-//! The setup file is this same program under another name. Started as "MicFX-Setup.exe"
+//! The setup file is this same program under another name. Started as "AudioFX-Setup.exe"
 //! (or with --install) it copies itself into place instead of opening the window.
 
 #[cfg(windows)]
@@ -15,32 +15,46 @@ mod imp {
     use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
     use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, IDYES, MB_ICONINFORMATION, MB_ICONQUESTION, MB_OK, MB_YESNO};
 
-    const UNINSTALL_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\MicFX";
+    const UNINSTALL_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\AudioFX";
     const NO_WINDOW: u32 = 0x0800_0000;
 
     fn install_dir() -> PathBuf {
-        PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("Programs").join("Mic FX")
+        PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("Programs").join("AudioFX")
     }
 
     fn shortcut() -> PathBuf {
-        PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default()).join(r"Microsoft\Windows\Start Menu\Programs\Mic FX.lnk")
+        PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default()).join(r"Microsoft\Windows\Start Menu\Programs\AudioFX.lnk")
     }
 
     fn ask(text: &str) -> bool {
-        unsafe { MessageBoxW(None, &HSTRING::from(text), w!("Mic FX Setup"), MB_YESNO | MB_ICONQUESTION) == IDYES }
+        unsafe { MessageBoxW(None, &HSTRING::from(text), w!("AudioFX Setup"), MB_YESNO | MB_ICONQUESTION) == IDYES }
     }
 
     fn tell(text: &str) {
         unsafe {
-            MessageBoxW(None, &HSTRING::from(text), w!("Mic FX Setup"), MB_OK | MB_ICONINFORMATION);
+            MessageBoxW(None, &HSTRING::from(text), w!("AudioFX Setup"), MB_OK | MB_ICONINFORMATION);
         }
     }
 
     fn stop_running() {
-        // every running copy except this one: the uninstaller is itself called MicFX.exe
+        // every running copy except this one: the uninstaller is itself called AudioFX.exe
         let not_me = format!("PID ne {}", std::process::id());
-        let _ = Command::new("taskkill").args(["/IM", "MicFX.exe", "/FI", &not_me, "/F"]).creation_flags(NO_WINDOW).output();
+        let _ = Command::new("taskkill").args(["/IM", "AudioFX.exe", "/FI", &not_me, "/F"]).creation_flags(NO_WINDOW).output();
         std::thread::sleep(std::time::Duration::from_millis(600));
+    }
+
+    /// AudioFX replaces Mic FX: its program, autostart, shortcut and Apps entry go. Its settings
+    /// were already copied over by state::adopt_old_settings.
+    fn remove_mic_fx() {
+        let _ = Command::new("taskkill").args(["/IM", "MicFX.exe", "/F"]).creation_flags(NO_WINDOW).output();
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        let user = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER);
+        if let Ok(run) = user.open_subkey_with_flags(r"Software\Microsoft\Windows\CurrentVersion\Run", winreg::enums::KEY_WRITE) {
+            let _ = run.delete_value("MicFX");
+        }
+        let _ = user.delete_subkey_all(r"Software\Microsoft\Windows\CurrentVersion\Uninstall\MicFX");
+        let _ = std::fs::remove_file(PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default()).join(r"Microsoft\Windows\Start Menu\Programs\Mic FX.lnk"));
+        let _ = std::fs::remove_dir_all(PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("Programs").join("Mic FX"));
     }
 
     fn write_shortcut(target: &PathBuf) -> windows::core::Result<()> {
@@ -60,7 +74,7 @@ mod imp {
     fn register(exe: &PathBuf) {
         let Ok((key, _)) = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER).create_subkey(UNINSTALL_KEY) else { return };
         let exe_text = exe.display().to_string();
-        let _ = key.set_value("DisplayName", &"Mic FX");
+        let _ = key.set_value("DisplayName", &"AudioFX");
         let _ = key.set_value("DisplayVersion", &env!("CARGO_PKG_VERSION"));
         let _ = key.set_value("Publisher", &"Delta");
         let _ = key.set_value("DisplayIcon", &exe_text);
@@ -83,13 +97,15 @@ mod imp {
             return 2;
         }
         let dir = install_dir();
-        if !silent && !ask(&format!("Install Mic FX {} for this Windows account?\n\nIt goes into\n{}\nand gets a Start menu entry. No administrator rights are needed.", env!("CARGO_PKG_VERSION"), dir.display())) {
+        if !silent && !ask(&format!("Install AudioFX {} for this Windows account?\n\nIt goes into\n{}\nand gets a Start menu entry. No administrator rights are needed.", env!("CARGO_PKG_VERSION"), dir.display())) {
             return 1;
         }
-        let autostart = if silent { autostart } else { ask("Start Mic FX automatically when Windows starts?\n\nIt then sits in the tray with your microphone already processed. You can change this later inside Mic FX.") };
+        let autostart = if silent { autostart } else { ask("Start AudioFX automatically when Windows starts?\n\nIt then sits in the tray with your microphone already processed. You can change this later inside AudioFX.") };
 
         stop_running();
-        let target = dir.join("MicFX.exe");
+        state::adopt_old_settings();
+        remove_mic_fx();
+        let target = dir.join("AudioFX.exe");
         let copied = std::fs::create_dir_all(&dir).and_then(|_| std::fs::copy(std::env::current_exe()?, &target));
         if let Err(error) = copied {
             if !silent {
@@ -109,14 +125,14 @@ mod imp {
         if silent {
             return 0;
         }
-        if ask("Mic FX is installed.\n\nIn Discord, OBS and other apps, choose \"CABLE Output\" as your microphone.\n\nStart Mic FX now?") {
+        if ask("AudioFX is installed.\n\nIn Discord, OBS and other apps, choose \"CABLE Output\" as your microphone.\n\nStart AudioFX now?") {
             let _ = Command::new(&target).spawn();
         }
         0
     }
 
     pub fn uninstall(silent: bool) -> i32 {
-        if !silent && !ask("Remove Mic FX from this Windows account?") {
+        if !silent && !ask("Remove AudioFX from this Windows account?") {
             return 1;
         }
         let wipe = !silent && ask("Also delete your settings, saved presets and test recordings?");
@@ -137,7 +153,7 @@ mod imp {
             let _ = std::fs::remove_dir_all(&dir);
         }
         if !silent {
-            tell("Mic FX has been removed.\n\nVB-Cable is a separate program and was left installed.");
+            tell("AudioFX has been removed.\n\nVB-Cable is a separate program and was left installed.");
         }
         0
     }

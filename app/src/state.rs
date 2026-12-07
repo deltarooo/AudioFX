@@ -11,11 +11,31 @@ pub struct Settings {
     pub enabled: bool,
     /// Microphone by name, empty for the system default.
     pub input: String,
+    /// The mics that get a one-click button, in the order they were added.
+    pub mics: Vec<String>,
+    /// Preset and effect settings each mic had when it was last switched away from.
+    pub mic_profiles: BTreeMap<String, MicProfile>,
+    /// Speakers by name. The first one is made the Windows default, the others play the same.
+    pub outputs: Vec<String>,
     pub monitor: bool,
     pub monitor_volume: f32,
-    /// Where "hear myself" plays, empty for the system default output.
+    /// Where "hear myself" plays, empty for the main speaker.
     pub monitor_output: String,
+    /// Mouse back button shares the app under the cursor onto the mic.
+    pub share_button: bool,
+    /// Apps that play on the music channel instead of the speakers, by program name.
+    pub music_apps: Vec<String>,
+    /// The output the music channel plays into, empty when there is no music channel.
+    pub music_device: String,
     pub autostart: bool,
+    pub preset: String,
+    #[serde(flatten)]
+    pub params: Params,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MicProfile {
     pub preset: String,
     #[serde(flatten)]
     pub params: Params,
@@ -23,16 +43,100 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { enabled: true, input: String::new(), monitor: false, monitor_volume: 0.0, monitor_output: String::new(), autostart: false, preset: "Flat".into(), params: Params::default() }
+        Settings {
+            enabled: true,
+            input: String::new(),
+            mics: Vec::new(),
+            mic_profiles: BTreeMap::new(),
+            outputs: Vec::new(),
+            monitor: false,
+            monitor_volume: 0.0,
+            monitor_output: String::new(),
+            share_button: true,
+            music_apps: Vec::new(),
+            music_device: String::new(),
+            autostart: false,
+            preset: "Flat".into(),
+            params: Params::default(),
+        }
+    }
+}
+
+impl Settings {
+    /// Makes `name` the active mic. The one being left keeps its preset and effects, and the
+    /// new one gets back what it had. A mic seen for the first time starts from the current sound.
+    pub fn switch_mic(&mut self, name: &str) {
+        if name == self.input {
+            return;
+        }
+        self.remember_mic();
+        self.input = name.to_string();
+        self.add_mic(name);
+        if let Some(profile) = self.mic_profiles.get(name) {
+            self.preset = profile.preset.clone();
+            self.params = profile.params.clone();
+        }
+    }
+
+    pub fn remember_mic(&mut self) {
+        let profile = MicProfile { preset: self.preset.clone(), params: self.params.clone() };
+        self.mic_profiles.insert(self.input.clone(), profile);
+    }
+
+    pub fn add_mic(&mut self, name: &str) {
+        if !self.mics.iter().any(|m| m == name) {
+            self.mics.push(name.to_string());
+        }
+    }
+
+    pub fn remove_mic(&mut self, name: &str) {
+        self.mics.retain(|m| m != name);
+        self.mic_profiles.remove(name);
+    }
+
+    /// The preset name shown on a mic's button.
+    pub fn mic_preset(&self, name: &str) -> String {
+        let preset = if name == self.input { &self.preset } else { self.mic_profiles.get(name).map_or(&self.preset, |p| &p.preset) };
+        if preset.is_empty() { "Custom".into() } else { preset.clone() }
+    }
+
+    pub fn main_output(&self) -> &str {
+        self.outputs.first().map_or("", |s| s.as_str())
     }
 }
 
 pub fn dir() -> PathBuf {
-    let base = std::env::var_os("APPDATA")
+    base_dir().join("AudioFX")
+}
+
+fn base_dir() -> PathBuf {
+    std::env::var_os("APPDATA")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))
-        .unwrap_or_else(|| PathBuf::from("."));
-    base.join("MicFX")
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// Settings, presets and takes from the old Mic FX move over the first time AudioFX runs.
+pub fn adopt_old_settings() {
+    let old = base_dir().join("MicFX");
+    if dir().exists() || !old.exists() {
+        return;
+    }
+    let _ = copy_dir(&old, &dir());
+}
+
+fn copy_dir(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let target = to.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_dir(&entry.path(), &target)?;
+        } else {
+            std::fs::copy(entry.path(), target)?;
+        }
+    }
+    Ok(())
 }
 
 pub fn takes_dir() -> PathBuf {
@@ -40,7 +144,8 @@ pub fn takes_dir() -> PathBuf {
 }
 
 fn read<T: serde::de::DeserializeOwned + Default>(name: &str) -> T {
-    std::fs::read_to_string(dir().join(name)).ok().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default()
+    // Notepad and PowerShell like to start the file with a byte order mark
+    std::fs::read_to_string(dir().join(name)).ok().and_then(|text| serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()).unwrap_or_default()
 }
 
 fn write<T: Serialize>(name: &str, value: &T) {
@@ -55,7 +160,13 @@ fn write<T: Serialize>(name: &str, value: &T) {
 
 impl Settings {
     pub fn load() -> Self {
-        read("state.json")
+        let mut s: Settings = read("state.json");
+        // settings from before mic buttons existed
+        if s.mics.is_empty() && !s.input.is_empty() {
+            let input = s.input.clone();
+            s.add_mic(&input);
+        }
+        s
     }
 
     pub fn save(&self) {

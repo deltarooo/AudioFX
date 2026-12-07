@@ -1,4 +1,4 @@
-//! The audio side. One thread captures the microphone, runs the effect chain and writes the
+﻿//! The audio side. One thread captures the microphone, runs the effect chain and writes the
 //! result into the virtual cable, and to the headphones too when monitoring is on.
 use crate::state::{self, Settings, Take};
 use micfx_dsp::Params;
@@ -18,6 +18,8 @@ pub struct Shared {
     pub out_peak: AtomicU32,
     pub running: AtomicBool,
     pub status: Mutex<String>,
+    /// Problems with the speakers, empty when there are none.
+    pub speaker_status: Mutex<String>,
     pub recording: AtomicBool,
     pub quit: AtomicBool,
     pub take_done: Mutex<Option<Take>>,
@@ -32,6 +34,7 @@ impl Shared {
             out_peak: AtomicU32::new(0),
             running: AtomicBool::new(false),
             status: Mutex::new(String::new()),
+            speaker_status: Mutex::new(String::new()),
             recording: AtomicBool::new(false),
             quit: AtomicBool::new(false),
             take_done: Mutex::new(None),
@@ -51,6 +54,10 @@ impl Shared {
 
     pub fn set_status(&self, text: impl Into<String>) {
         *self.status.lock().unwrap() = text.into();
+    }
+
+    pub fn set_speaker_status(&self, text: String) {
+        *self.speaker_status.lock().unwrap() = text;
     }
 
     /// Highest level since the last call, as a linear amplitude.
