@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use wasapi::{initialize_mta, AudioClient, Direction, SampleType, StreamMode, WaveFormat};
-use windows::core::{w, PWSTR};
+use windows::core::{w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
 use windows::Win32::Graphics::Gdi::*;
@@ -42,6 +42,8 @@ const PULSE_SECONDS: f32 = 1.6;
 
 // windows that are never shared: the desktop and the taskbar
 const SKIP_CLASSES: [&str; 4] = ["Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"];
+const STORE_FRAME_CLASS: &str = "ApplicationFrameWindow";
+const STORE_APP_CLASS: PCWSTR = w!("Windows.UI.Core.CoreWindow");
 
 static BUTTON_ON: AtomicBool = AtomicBool::new(true);
 static THREAD: AtomicU32 = AtomicU32::new(0);
@@ -207,8 +209,7 @@ fn toggle(at: POINT) {
         return;
     }
     let target = unsafe { GetAncestor(WindowFromPoint(at), GA_ROOT) };
-    let mut pid = 0u32;
-    unsafe { GetWindowThreadProcessId(target, Some(&mut pid)) };
+    let pid = sound_pid(target);
     if pid == 0 || pid == std::process::id() || SKIP_CLASSES.contains(&class_name(target).as_str()) {
         return;
     }
@@ -223,6 +224,19 @@ fn end() {
     // dropping it stops the capture and closes the frame
     SHARING.with(|s| s.borrow_mut().take());
     *CURRENT.lock().unwrap() = None;
+}
+
+/// The process that plays the window's sound. Store apps like Media Player sit inside a frame
+/// window owned by ApplicationFrameHost, the app itself owns the CoreWindow child.
+fn sound_pid(window: HWND) -> u32 {
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(window, Some(&mut pid)) };
+    if class_name(window) == STORE_FRAME_CLASS {
+        if let Ok(app) = unsafe { FindWindowExW(Some(window), None, STORE_APP_CLASS, PCWSTR::null()) } {
+            unsafe { GetWindowThreadProcessId(app, Some(&mut pid)) };
+        }
+    }
+    pid
 }
 
 fn class_name(hwnd: HWND) -> String {
