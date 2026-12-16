@@ -7,6 +7,22 @@ pub const DEFAULT_SHAPES: [Kind; 6] = [Kind::HighPass, Kind::LowShelf, Kind::Pea
 // Butterworth, the flattest cut without a bump
 const FLAT_Q: f32 = 0.707;
 
+/// A VST3 plugin in the chain, after the built-in effects. AudioFX hosts it, this only holds
+/// what is needed to bring it back.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PluginSlot {
+    /// Tells the slots of one chain apart, so a plugin keeps running while others are added
+    /// or removed around it.
+    pub id: u32,
+    pub path: String,
+    pub class_id: String,
+    pub name: String,
+    pub on: bool,
+    /// The plugin's own saved state, base64.
+    pub state: String,
+}
+
 /// Everything a preset stores. Field names and defaults match the Linux plugin.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -54,6 +70,7 @@ pub struct Params {
     pub comp_makeup: f32,
     pub limit_on: bool,
     pub limit_ceiling: f32,
+    pub plugins: Vec<PluginSlot>,
 }
 
 impl Default for Params {
@@ -100,6 +117,7 @@ impl Default for Params {
             comp_makeup: 0.0,
             limit_on: true,
             limit_ceiling: -1.0,
+            plugins: Vec::new(),
         }
     }
 }
@@ -176,9 +194,17 @@ impl Params {
         self.gate_hold = mic.gate_hold;
     }
 
+    /// A preset saved without plugins leaves the plugins that are in the chain now.
+    fn keep_plugins_of(&mut self, current: &Params) {
+        if self.plugins.is_empty() {
+            self.plugins = current.plugins.clone();
+        }
+    }
+
     pub fn apply_preset(&mut self, preset: &Params) {
         let mut next = preset.clone();
         next.keep_mic_of(self);
+        next.keep_plugins_of(self);
         *self = next;
     }
 
@@ -186,6 +212,7 @@ impl Params {
     pub fn same_tone(&self, other: &Params) -> bool {
         let mut other = other.clone();
         other.keep_mic_of(self);
+        other.keep_plugins_of(self);
         other == *self
     }
 

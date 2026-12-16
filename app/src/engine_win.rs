@@ -279,6 +279,7 @@ struct Source {
     mic: Mic,
     label: String,
     chain: Chain,
+    plugins: Vec<crate::plugins::Runner>,
     volume: f32,
     /// What a mic on its own clock captured that the mix hasn't used yet.
     waiting: VecDeque<f32>,
@@ -321,6 +322,7 @@ fn open_live_mics(settings: &Settings) -> Res<(Vec<Source>, bool)> {
                 mic,
                 label,
                 chain: Chain::new(settings.mic_params(name)),
+                plugins: Vec::new(),
                 volume: db(settings.mic_volume(name)),
                 waiting: VecDeque::new(),
                 primed: false,
@@ -367,6 +369,8 @@ fn session(shared: &Arc<Shared>) -> Res<()> {
     let mut mix = Vec::with_capacity(RATE / 50);
     let mut to_cable = Vec::with_capacity(RATE / 50);
     let mut current = seen;
+    // the plugins are picked up on the first block
+    let mut rack_seen = None;
     loop {
         if shared.quit.load(Ordering::Relaxed) {
             return Ok(());
@@ -385,6 +389,14 @@ fn session(shared: &Arc<Shared>) -> Res<()> {
             }
             monitor_volume = db(s.monitor_volume);
             settings = s;
+            rack_seen = None;
+        }
+        let rack_now = shared.rack.generation();
+        if rack_seen != Some(rack_now) {
+            rack_seen = Some(rack_now);
+            for source in &mut sources {
+                source.plugins = shared.rack.chain(&source.name, &settings.mic_params(&source.name).plugins).into_iter().map(crate::plugins::Runner::new).collect();
+            }
         }
         if sources.iter().any(|s| s.mic.wants_reset()) {
             return Ok(());
@@ -407,6 +419,9 @@ fn session(shared: &Arc<Shared>) -> Res<()> {
                 Shared::note_peak(&shared.in_peak, peak(&source.block));
             }
             source.chain.process(&mut source.block);
+            for plugin in &mut source.plugins {
+                plugin.process(&mut source.block);
+            }
             if edited {
                 Shared::note_peak(&shared.out_peak, peak(&source.block));
             }

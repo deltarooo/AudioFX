@@ -7,6 +7,7 @@ OBS, games and VR apps through a virtual microphone.
 - Several mics at once, mixed together. Handy when you go in and out of VR: the desk mic and
   the headset mic can both be live, and an unplugged one just drops out.
 - Several speakers at once. Tick your desk speakers and your VR headset and both play.
+- VST3 plugins after the built-in effects, for a pitch shifter or anything else you like.
 - Presets per mic, a test recorder, hear yourself, an app music channel for streaming, and
   sharing an app's sound with the people you're talking to.
 
@@ -40,6 +41,13 @@ voice sound hollow. Leave OBS's own noise filters off the CABLE Output source to
 
 Never make CABLE Input your default speaker, or everything plays into the cable and you
 hear nothing.
+
+## Plugins
+
+Install a VST3 plugin the usual way, into `C:\Program Files\Common Files\VST3`, then click
+**+ Plugin** under the effects and pick it. Click a plugin's tile to open its window, its
+settings are saved with the mic and in presets. A preset saved without plugins leaves the ones
+you have in place.
 
 ## Troubleshooting
 

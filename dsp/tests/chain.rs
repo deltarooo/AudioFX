@@ -176,3 +176,14 @@ fn a_notch_band_takes_out_its_frequency() {
     let past = run(&p, sine(3000.0, -10.0, 1.0));
     assert!((sine_db(tail(&past)) + 10.0).abs() < 0.5, "3 kHz came out at {}", sine_db(tail(&past)));
 }
+
+#[test]
+fn presets_without_plugins_leave_the_plugins_in_place() {
+    let mut p = Params::default();
+    p.plugins.push(micfx_dsp::PluginSlot { id: 1, name: "Graillon 3".into(), on: true, ..Default::default() });
+    let old_preset = Params { comp_ratio: 6.0, ..Params::default() };
+    p.apply_preset(&old_preset);
+    assert_eq!(p.plugins.len(), 1);
+    assert_eq!(p.comp_ratio, 6.0);
+    assert!(p.same_tone(&old_preset));
+}

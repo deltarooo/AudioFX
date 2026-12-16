@@ -11,7 +11,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 mod help;
+mod plugins;
 use help::Overlay;
+use plugins::Tile;
 
 const BG: Color32 = Color32::from_rgb(17, 18, 20);
 const CARD: Color32 = Color32::from_rgb(24, 25, 29);
@@ -177,6 +179,8 @@ pub struct App {
     updater: crate::update::Updater,
     /// The newest version the update screen has already opened for by itself.
     announced: String,
+    plugin_host: crate::plugins::Host,
+    plugins_synced: bool,
     /// The folder picker for takes, while it is open.
     folder_pick: Option<std::sync::mpsc::Receiver<Option<std::path::PathBuf>>>,
     takes_folder_problem: String,
@@ -195,6 +199,8 @@ impl App {
             cable: crate::setup::CableSetup::new(),
             updater: crate::update::Updater::new(),
             announced: String::new(),
+            plugin_host: crate::plugins::Host::new(),
+            plugins_synced: false,
             folder_pick: None,
             takes_folder_problem: String::new(),
             shared,
@@ -225,6 +231,7 @@ impl App {
             return HIDDEN_FRAME;
         }
         let moving = self.overlay.is_some()
+            || self.plugin_host.editors_open()
             || self.out_db > METER_FLOOR
             || self.held_db > HEARD_FLOOR
             || self.mic_db.values().any(|&db| db > METER_FLOOR)
@@ -286,6 +293,7 @@ impl App {
         }
         *self.shared.settings.lock().unwrap() = self.settings.clone();
         self.shared.version.fetch_add(1, Ordering::Release);
+        self.sync_plugins();
         if self.settings.autostart != before.autostart {
             crate::system::set_autostart(self.settings.autostart);
         }
@@ -304,6 +312,7 @@ impl eframe::App for App {
         }
         self.tick();
         let before = self.settings.clone();
+        self.plugin_tick();
         self.takes_folder_picked();
         let panel = |x: i8, y: i8| egui::Frame::new().fill(BG).inner_margin(Margin::symmetric(x, y));
         egui::TopBottomPanel::top("header").exact_height(60.0).frame(panel(20, 0)).show(ctx, |ui| self.header(ui));
@@ -799,14 +808,22 @@ impl App {
         let columns = if ui.available_width() >= SIX_TILES_WIDTH { 6 } else { 3 };
         let gap = 8.0;
         let width = (ui.available_width() - gap * (columns - 1) as f32) / columns as f32;
-        for row in EFFECTS.chunks(columns) {
+        let tiles: Vec<Tile> = EFFECTS.iter().map(|&e| Tile::Effect(e)).chain(self.settings.params.plugins.iter().map(|p| Tile::Plugin(p.id))).chain([Tile::AddPlugin]).collect();
+        for row in tiles.chunks(columns) {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
-                for &effect in row {
-                    self.effect_tile(ui, effect, width);
+                for tile in row {
+                    match *tile {
+                        Tile::Effect(effect) => self.effect_tile(ui, effect, width),
+                        Tile::Plugin(id) => self.plugin_tile(ui, id, width),
+                        Tile::AddPlugin => self.add_plugin_tile(ui, width),
+                    }
                 }
             });
             ui.add_space(gap);
+        }
+        if !self.plugin_host.problem.is_empty() {
+            ui.label(RichText::new(&self.plugin_host.problem).size(12.5).color(HOT));
         }
     }
 

@@ -8,7 +8,7 @@ mod dynamics;
 mod params;
 
 pub use biquad::{Biquad, Kind};
-pub use params::Params;
+pub use params::{Params, PluginSlot};
 
 use denoise::Denoiser;
 use dynamics::{Compressor, Gate, Limiter};

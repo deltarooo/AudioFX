@@ -130,6 +130,10 @@ impl Settings {
         if name == self.input { &self.params } else { self.mic_profiles.get(name).map_or(&self.params, |p| &p.params) }
     }
 
+    pub fn mic_params_mut(&mut self, name: &str) -> Option<&mut Params> {
+        if name == self.input { Some(&mut self.params) } else { self.mic_profiles.get_mut(name).map(|p| &mut p.params) }
+    }
+
     /// The preset name shown on a mic's button.
     pub fn mic_preset(&self, name: &str) -> String {
         let preset = if name == self.input { &self.preset } else { self.mic_profiles.get(name).map_or(&self.preset, |p| &p.preset) };

@@ -11,6 +11,7 @@ mod install;
 mod music;
 #[cfg(windows)]
 mod output;
+mod plugins;
 mod setup;
 #[cfg(windows)]
 mod share;

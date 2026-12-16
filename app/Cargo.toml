@@ -1,6 +1,6 @@
 [package]
 name = "audiofx"
-version = "0.2.2"
+version = "0.3.0"
 edition = "2021"
 
 [dependencies]
@@ -8,6 +8,8 @@ micfx_dsp = { path = "../dsp" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+vst3-host = { version = "0.12", default-features = false }
+base64 = "0.22"
 
 [build-dependencies]
 winresource = "0.1"

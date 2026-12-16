@@ -28,6 +28,7 @@ pub struct Shared {
     pub recording: AtomicBool,
     pub quit: AtomicBool,
     pub take_done: Mutex<Option<Take>>,
+    pub rack: crate::plugins::Rack,
 }
 
 impl Shared {
@@ -44,6 +45,7 @@ impl Shared {
             recording: AtomicBool::new(false),
             quit: AtomicBool::new(false),
             take_done: Mutex::new(None),
+            rack: crate::plugins::Rack::default(),
         })
     }
 
