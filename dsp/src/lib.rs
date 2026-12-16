@@ -59,7 +59,7 @@ impl Chain {
         }
         self.gain = db(p.gain);
         self.denoiser.set(p.denoise_on, p.denoise_strength / 100.0);
-        self.gate.set(p.gate_on, p.gate_threshold);
+        self.gate.set(p.gate_on, p.gate_threshold, p.gate_hold);
         self.comp.set(p.comp_threshold.max(-30.0), if p.comp_on { p.comp_ratio } else { 1.0 }, if p.comp_on { p.comp_makeup } else { 0.0 });
         // both halves at Q 0.5 with the high one inverted add back up flat
         self.ds_low.set(Kind::LowPass, p.deess_freq, 0.0, 0.5);

@@ -1,83 +1,111 @@
-use crate::{db, to_db, Biquad, Kind, RATE};
+use crate::{db, to_db, RATE};
 use std::collections::VecDeque;
+use std::f32::consts::PI;
 
 fn coef(ms: f32) -> f32 {
     (-1.0 / (RATE * ms / 1000.0)).exp()
 }
 
-#[derive(PartialEq)]
-enum Stage {
-    Closed,
-    Opening,
-    Open,
-    Holding(usize),
-    Closing,
+// the key only listens between these, so a bump on the desk or a keyboard click doesn't open it
+const KEY_HP_HZ: f32 = 100.0;
+const KEY_LP_HZ: f32 = 8000.0;
+// the level is the key's power averaged over about this long: a 2 ms click doesn't count,
+// the end of a word shows within a few ms
+const FOLLOW_MS: f32 = 10.0;
+// closes this far under where it opens, so a voice hovering at the threshold doesn't flutter it
+const CLOSE_BELOW_DB: f32 = 6.0;
+const ATTACK_MS: f32 = 5.0;
+const RELEASE_MS: f32 = 120.0;
+const MAX_HOLD_MS: f32 = 2000.0;
+const DENORMAL: f32 = 1e-20;
+
+fn samples(ms: f32) -> f32 {
+    ms * 0.001 * RATE
 }
 
-/// Noise gate keyed on the 100 Hz to 8 kHz band, so rumble and hiss do not hold it open.
+/// The Linux plugin's own gate (gate.c), sample for sample. Opens when the voice gets above the
+/// threshold, stays open while it is above the close level, closes `hold` ms after the last time
+/// it was, then fades out over the release.
 pub struct Gate {
     on: bool,
-    threshold: f32,
-    key_low: Biquad,
-    key_high: Biquad,
-    env: f32,
+    open: f32,
+    close: f32,
+    hold: f32,
+    up: f32,
+    down: f32,
+    follow: f32,
+    hp_a: f32,
+    lp_b: f32,
+    hp_x: f32,
+    hp_y: f32,
+    lp1: f32,
+    lp2: f32,
+    level: f32,
     gain: f32,
-    stage: Stage,
+    held: f32,
 }
-
-const ATTACK_MS: f32 = 5.0;
-const HOLD_MS: f32 = 250.0;
-const DECAY_MS: f32 = 200.0;
 
 impl Gate {
     pub fn new() -> Self {
-        let mut gate = Gate { on: true, threshold: 0.0, key_low: Biquad::default(), key_high: Biquad::default(), env: 0.0, gain: 0.0, stage: Stage::Closed };
-        gate.key_low.set(Kind::HighPass, 100.0, 0.0, 0.707);
-        gate.key_high.set(Kind::LowPass, 8000.0, 0.0, 0.707);
-        gate
+        Gate {
+            on: true,
+            open: 0.0,
+            close: 0.0,
+            hold: 0.0,
+            up: 1.0 / samples(ATTACK_MS).max(1.0),
+            down: 1.0 / samples(RELEASE_MS).max(1.0),
+            follow: (-1.0 / samples(FOLLOW_MS)).exp(),
+            hp_a: (-2.0 * PI * KEY_HP_HZ / RATE).exp(),
+            lp_b: 1.0 - (-2.0 * PI * KEY_LP_HZ / RATE).exp(),
+            hp_x: 0.0,
+            hp_y: 0.0,
+            lp1: 0.0,
+            lp2: 0.0,
+            level: 0.0,
+            gain: 0.0,
+            held: 0.0,
+        }
     }
 
-    pub fn set(&mut self, on: bool, threshold_db: f32) {
+    pub fn set(&mut self, on: bool, threshold_db: f32, hold_ms: f32) {
         self.on = on;
-        self.threshold = db(threshold_db);
+        // compared with power, so dB / 10
+        self.open = 10f32.powf(threshold_db / 10.0);
+        self.close = 10f32.powf((threshold_db - CLOSE_BELOW_DB) / 10.0);
+        self.hold = samples(hold_ms.clamp(0.0, MAX_HOLD_MS));
     }
 
     #[inline]
     pub fn run(&mut self, x: f32) -> f32 {
-        let key = self.key_high.run(self.key_low.run(x)).abs();
-        self.env = key.max(self.env * coef(5.0));
         if !self.on {
+            self.gain = 1.0;
             return x;
         }
-        let loud = self.env > self.threshold;
-        self.stage = match std::mem::replace(&mut self.stage, Stage::Closed) {
-            Stage::Closed if loud => Stage::Opening,
-            Stage::Opening => {
-                self.gain += 1000.0 / (ATTACK_MS * RATE);
-                if self.gain >= 1.0 {
-                    self.gain = 1.0;
-                    Stage::Open
-                } else {
-                    Stage::Opening
-                }
+        self.hp_y = self.hp_a * (self.hp_y + x - self.hp_x);
+        self.hp_x = x;
+        self.lp1 += self.lp_b * (self.hp_y - self.lp1);
+        self.lp2 += self.lp_b * (self.lp1 - self.lp2);
+        // times two so a steady tone reads at its peak
+        self.level = self.follow * self.level + (1.0 - self.follow) * 2.0 * self.lp2 * self.lp2;
+        if self.level >= self.open || (self.gain > 0.0 && self.level >= self.close) {
+            self.held = self.hold;
+            self.gain = (self.gain + self.up).min(1.0);
+        } else if self.held > 0.0 {
+            self.held -= 1.0;
+        } else if self.gain > 0.0 {
+            self.gain = (self.gain - self.down).max(0.0);
+        }
+        self.flush_denormals();
+        // a squared fade sounds even, a straight one drops off at the very end
+        x * self.gain * self.gain
+    }
+
+    fn flush_denormals(&mut self) {
+        for v in [&mut self.hp_y, &mut self.lp1, &mut self.lp2, &mut self.level] {
+            if v.abs() < DENORMAL {
+                *v = 0.0;
             }
-            Stage::Open if !loud => Stage::Holding((HOLD_MS * RATE / 1000.0) as usize),
-            Stage::Holding(_) if loud => Stage::Open,
-            Stage::Holding(0) => Stage::Closing,
-            Stage::Holding(n) => Stage::Holding(n - 1),
-            Stage::Closing if loud => Stage::Opening,
-            Stage::Closing => {
-                self.gain -= 1000.0 / (DECAY_MS * RATE);
-                if self.gain <= 0.0 {
-                    self.gain = 0.0;
-                    Stage::Closed
-                } else {
-                    Stage::Closing
-                }
-            }
-            other => other,
-        };
-        x * self.gain
+        }
     }
 }
 

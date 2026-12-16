@@ -8,6 +8,8 @@ pub struct Params {
     pub gain: f32,
     pub gate_on: bool,
     pub gate_threshold: f32,
+    // ms the gate stays open after the voice drops under the close level
+    pub gate_hold: f32,
     pub denoise_on: bool,
     pub denoise_strength: f32,
     pub eq_on: bool,
@@ -48,6 +50,7 @@ impl Default for Params {
             gain: 0.0,
             gate_on: true,
             gate_threshold: -50.0,
+            gate_hold: 120.0,
             denoise_on: false,
             denoise_strength: 50.0,
             eq_on: true,
@@ -131,6 +134,35 @@ impl Params {
             ("Calls", make(120.0, -2.0, -4.0, 5.0, 1.0, -26.0, 5.0, 6.0)),
             ("Stream", make(85.0, 2.0, -2.0, 4.0, 3.0, -28.0, 6.0, 7.0)),
         ]
+    }
+
+    /// Gain and gate depend on the mic, not the tone, so presets leave them alone (the Linux
+    /// plugin's MIC_KEYS).
+    fn keep_mic_of(&mut self, mic: &Params) {
+        self.gain = mic.gain;
+        self.gate_on = mic.gate_on;
+        self.gate_threshold = mic.gate_threshold;
+        self.gate_hold = mic.gate_hold;
+    }
+
+    pub fn apply_preset(&mut self, preset: &Params) {
+        let mut next = preset.clone();
+        next.keep_mic_of(self);
+        *self = next;
+    }
+
+    /// The same sound apart from the mic settings.
+    pub fn same_tone(&self, other: &Params) -> bool {
+        let mut other = other.clone();
+        other.keep_mic_of(self);
+        other == *self
+    }
+
+    /// What a saved preset stores: the mic settings are left at their defaults.
+    pub fn tone(&self) -> Params {
+        let mut tone = self.clone();
+        tone.keep_mic_of(&Params::default());
+        tone
     }
 
     /// Takes over only what a factory preset defines.

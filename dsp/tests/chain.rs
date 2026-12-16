@@ -90,6 +90,19 @@ fn gate_closes_and_opens() {
     assert!((peak_db(tail(&run(&p, sine(1000.0, -20.0, 2.0)))) + 20.0).abs() < 0.1);
 }
 
+// a word, then silence: open for the hold, then 120 ms of fade
+#[test]
+fn gate_holds_then_fades() {
+    let p = Params { gate_on: true, gate_threshold: -40.0, gate_hold: 200.0, ..bypass() };
+    let mut input = sine(1000.0, -20.0, 0.5);
+    input.extend(sine(1000.0, -60.0, 1.0));
+    let out = run(&p, input);
+    let ms = |t: usize| &out[24000 + t * 48..24000 + (t + 10) * 48];
+    assert!(peak_db(ms(150)) > -61.0, "still open in the hold");
+    assert!(peak_db(ms(300)) < -62.0 && peak_db(ms(300)) > -100.0, "fading");
+    assert!(peak_db(ms(500)) < -100.0, "closed");
+}
+
 #[test]
 fn deesser_only_touches_highs() {
     let off = Params { deess_on: false, deess_freq: 5000.0, ..bypass() };
@@ -130,3 +143,4 @@ fn table_for_comparison_with_linux() {
         println!("rust  {name:<5} [{}]", row.join(", "));
     }
 }
+
