@@ -135,6 +135,9 @@ pub struct Host {
     vst: Option<Vst3Host>,
     available: Arc<Mutex<Vec<Available>>>,
     editors: BTreeMap<Key, editor::Window>,
+    /// Removed plugins the audio thread may still be running. VST3 wants them shut down on this
+    /// thread, so they wait here until nothing else holds them.
+    retired: Vec<Loaded>,
     saved_at: Instant,
     /// Why the last plugin that failed didn't load, for the window to show.
     pub problem: String,
@@ -146,7 +149,7 @@ impl Host {
         let filled = available.clone();
         std::thread::spawn(move || *filled.lock().unwrap() = find_plugins());
         let vst = Vst3Host::builder().sample_rate(RATE).block_size(MAX_BLOCK).input_channels(2).output_channels(2).with_process_isolation(false).build().ok();
-        Host { vst, available, editors: BTreeMap::new(), saved_at: Instant::now(), problem: String::new() }
+        Host { vst, available, editors: BTreeMap::new(), retired: Vec::new(), saved_at: Instant::now(), problem: String::new() }
     }
 
     pub fn available(&self) -> Vec<Available> {
@@ -200,7 +203,7 @@ impl Host {
         };
         for key in stale {
             self.editors.remove(&key);
-            rack.loaded.lock().unwrap().remove(&key);
+            self.retired.extend(rack.loaded.lock().unwrap().remove(&key));
             changed = true;
         }
         for (key, slot) in &wanted {
@@ -250,6 +253,8 @@ impl Host {
 
     /// Keeps open editors running and collects plugin states that changed, for the settings.
     pub fn tick(&mut self, rack: &Rack) -> Vec<(Key, String)> {
+        // the audio thread lets go once it has seen the rack change
+        self.retired.retain(|l| Arc::strong_count(&l.plugin) > 1);
         let closed: Vec<Key> = self.editors.iter_mut().filter_map(|(key, window)| (!window.tick()).then(|| key.clone())).collect();
         let due = self.saved_at.elapsed() > SAVE_EVERY;
         if due {
