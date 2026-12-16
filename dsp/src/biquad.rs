@@ -1,7 +1,9 @@
 use crate::RATE;
+use serde::{Deserialize, Serialize};
 use std::f32::consts::PI;
 
-#[derive(Clone, Copy, Debug, PartialEq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Kind {
     #[default]
     Peaking,
@@ -9,6 +11,19 @@ pub enum Kind {
     LowPass,
     LowShelf,
     HighShelf,
+    Notch,
+}
+
+impl Kind {
+    /// Cuts and notches ignore the gain.
+    pub fn has_gain(self) -> bool {
+        matches!(self, Kind::Peaking | Kind::LowShelf | Kind::HighShelf)
+    }
+
+    /// Shelves have a fixed slope, everything else takes a Q.
+    pub fn has_width(self) -> bool {
+        !matches!(self, Kind::LowShelf | Kind::HighShelf)
+    }
 }
 
 /// Second order filter, transposed direct form 2.
@@ -71,6 +86,10 @@ fn coefficients(kind: Kind, freq: f32, gain_db: f32, q: f32) -> ([f32; 3], [f32;
         Kind::LowPass => {
             let alpha = sn / (2.0 * q);
             ([(1.0 - cs) / 2.0, 1.0 - cs, (1.0 - cs) / 2.0], [1.0 + alpha, -2.0 * cs, 1.0 - alpha])
+        }
+        Kind::Notch => {
+            let alpha = sn / (2.0 * q);
+            ([1.0, -2.0 * cs, 1.0], [1.0 + alpha, -2.0 * cs, 1.0 - alpha])
         }
         Kind::Peaking => {
             let alpha = sn / (2.0 * q);

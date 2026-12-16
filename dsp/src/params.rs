@@ -1,6 +1,12 @@
 use crate::Kind;
 use serde::{Deserialize, Serialize};
 
+/// What the six advanced EQ bands were before their shape could be changed. Presets without
+/// shapes get these, so they sound the same.
+pub const DEFAULT_SHAPES: [Kind; 6] = [Kind::HighPass, Kind::LowShelf, Kind::Peaking, Kind::Peaking, Kind::Peaking, Kind::HighShelf];
+// Butterworth, the flattest cut without a bump
+const FLAT_Q: f32 = 0.707;
+
 /// Everything a preset stores. Field names and defaults match the Linux plugin.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -20,8 +26,11 @@ pub struct Params {
     pub eq_presence: f32,
     pub eq_air: f32,
     pub eq_hp_f: f32,
+    pub eq_hp_g: f32,
+    pub eq_hp_q: f32,
     pub eq_ls_f: f32,
     pub eq_ls_g: f32,
+    pub eq_ls_q: f32,
     pub eq_p1_f: f32,
     pub eq_p1_g: f32,
     pub eq_p1_q: f32,
@@ -33,6 +42,9 @@ pub struct Params {
     pub eq_p3_q: f32,
     pub eq_hs_f: f32,
     pub eq_hs_g: f32,
+    pub eq_hs_q: f32,
+    /// The shape of each advanced band. Only AudioFX has these, the Linux plugin's bands are fixed.
+    pub eq_shapes: [Kind; 6],
     pub deess_on: bool,
     pub deess_threshold: f32,
     pub deess_freq: f32,
@@ -61,8 +73,11 @@ impl Default for Params {
             eq_presence: 0.0,
             eq_air: 0.0,
             eq_hp_f: 80.0,
+            eq_hp_g: 0.0,
+            eq_hp_q: FLAT_Q,
             eq_ls_f: 120.0,
             eq_ls_g: 0.0,
+            eq_ls_q: FLAT_Q,
             eq_p1_f: 320.0,
             eq_p1_g: 0.0,
             eq_p1_q: 1.0,
@@ -74,6 +89,8 @@ impl Default for Params {
             eq_p3_q: 0.9,
             eq_hs_f: 9000.0,
             eq_hs_g: 0.0,
+            eq_hs_q: FLAT_Q,
+            eq_shapes: DEFAULT_SHAPES,
             deess_on: false,
             deess_threshold: -24.0,
             deess_freq: 6000.0,
@@ -95,13 +112,14 @@ impl Params {
     /// The six EQ bands as (kind, freq, gain dB, q), whichever mode is active.
     pub fn bands(&self) -> [(Kind, f32, f32, f32); 6] {
         if self.advanced() {
+            let s = self.eq_shapes;
             [
-                (Kind::HighPass, self.eq_hp_f, 0.0, 0.707),
-                (Kind::LowShelf, self.eq_ls_f, self.eq_ls_g, 0.707),
-                (Kind::Peaking, self.eq_p1_f, self.eq_p1_g, self.eq_p1_q),
-                (Kind::Peaking, self.eq_p2_f, self.eq_p2_g, self.eq_p2_q),
-                (Kind::Peaking, self.eq_p3_f, self.eq_p3_g, self.eq_p3_q),
-                (Kind::HighShelf, self.eq_hs_f, self.eq_hs_g, 0.707),
+                (s[0], self.eq_hp_f, self.eq_hp_g, self.eq_hp_q),
+                (s[1], self.eq_ls_f, self.eq_ls_g, self.eq_ls_q),
+                (s[2], self.eq_p1_f, self.eq_p1_g, self.eq_p1_q),
+                (s[3], self.eq_p2_f, self.eq_p2_g, self.eq_p2_q),
+                (s[4], self.eq_p3_f, self.eq_p3_g, self.eq_p3_q),
+                (s[5], self.eq_hs_f, self.eq_hs_g, self.eq_hs_q),
             ]
         } else {
             [
@@ -113,6 +131,19 @@ impl Params {
                 (Kind::HighShelf, 9000.0, self.eq_air, 0.707),
             ]
         }
+    }
+
+    /// Writes back one advanced band's frequency, gain and Q.
+    pub fn set_band(&mut self, band: usize, freq: f32, gain: f32, q: f32) {
+        let fields = match band {
+            0 => (&mut self.eq_hp_f, &mut self.eq_hp_g, &mut self.eq_hp_q),
+            1 => (&mut self.eq_ls_f, &mut self.eq_ls_g, &mut self.eq_ls_q),
+            2 => (&mut self.eq_p1_f, &mut self.eq_p1_g, &mut self.eq_p1_q),
+            3 => (&mut self.eq_p2_f, &mut self.eq_p2_g, &mut self.eq_p2_q),
+            4 => (&mut self.eq_p3_f, &mut self.eq_p3_g, &mut self.eq_p3_q),
+            _ => (&mut self.eq_hs_f, &mut self.eq_hs_g, &mut self.eq_hs_q),
+        };
+        (*fields.0, *fields.1, *fields.2) = (freq, gain, q);
     }
 
     /// The four built-in presets. They only shape EQ and compressor, like on Linux.

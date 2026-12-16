@@ -1,4 +1,4 @@
-use micfx_dsp::{db, to_db, Chain, Params};
+use micfx_dsp::{db, to_db, Chain, Kind, Params};
 
 const SR: f32 = 48000.0;
 
@@ -154,4 +154,25 @@ fn quiet_mic_behind_a_shut_gate_wakes_up_at_once() {
     assert_eq!(peak_db(&out[start - 4800..start]), to_db(0.0));
     // the gate opens within its 5 ms attack, same as when the chain never went idle
     assert!(peak_db(&out[start + 480..start + 960]) > -12.0, "came out at {}", peak_db(&out[start + 480..start + 960]));
+}
+
+#[test]
+fn presets_from_before_band_shapes_keep_their_bands() {
+    let old: Params = serde_json::from_str(r#"{"eq_mode": "advanced", "eq_hp_f": 95.0, "eq_ls_g": 3.0, "eq_hs_g": -2.0}"#).unwrap();
+    let bands = old.bands();
+    assert_eq!(bands[0], (Kind::HighPass, 95.0, 0.0, 0.707));
+    assert_eq!(bands[1], (Kind::LowShelf, 120.0, 3.0, 0.707));
+    assert_eq!(bands[5], (Kind::HighShelf, 9000.0, -2.0, 0.707));
+}
+
+#[test]
+fn a_notch_band_takes_out_its_frequency() {
+    let mut p = Params { eq_on: true, eq_mode: "advanced".into(), ..bypass() };
+    p.eq_shapes[3] = Kind::Notch;
+    p.eq_p2_f = 1000.0;
+    p.eq_p2_q = 4.0;
+    let out = run(&p, sine(1000.0, -10.0, 1.0));
+    assert!(sine_db(tail(&out)) < -40.0, "came out at {}", sine_db(tail(&out)));
+    let past = run(&p, sine(3000.0, -10.0, 1.0));
+    assert!((sine_db(tail(&past)) + 10.0).abs() < 0.5, "3 kHz came out at {}", sine_db(tail(&past)));
 }

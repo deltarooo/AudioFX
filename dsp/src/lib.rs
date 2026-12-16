@@ -57,10 +57,12 @@ impl Chain {
     pub fn set(&mut self, p: &Params) {
         self.params = p.clone();
         let bands = p.bands();
-        let (kind, freq, _, q) = bands[0];
-        self.low_cut.set(kind, if p.eq_on { freq } else { 10.0 }, 0.0, q);
+        // with the EQ off only a 10 Hz cut stays, which keeps DC out
+        let (kind, freq, gain, q) = if p.eq_on { bands[0] } else { (Kind::HighPass, 10.0, 0.0, 0.707) };
+        self.low_cut.set(kind, freq, gain, q);
         for (slot, &(kind, freq, gain, q)) in self.eq.iter_mut().zip(bands[1..].iter()) {
-            slot.set(kind, freq, if p.eq_on { gain } else { 0.0 }, q);
+            let (kind, gain) = if p.eq_on { (kind, gain) } else { (Kind::Peaking, 0.0) };
+            slot.set(kind, freq, gain, q);
         }
         self.gain = db(p.gain);
         self.denoiser.set(p.denoise_on, p.denoise_strength / 100.0);

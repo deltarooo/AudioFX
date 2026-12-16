@@ -48,7 +48,14 @@ const TOO_LOUD: f32 = -3.0;
 const MIC_VOLUME: RangeInclusive<f32> = -24.0..=12.0;
 const TAKES_SHOWN: usize = 6;
 
-const BAND_NAMES: [&str; 6] = ["Low cut", "Low shelf", "Bell 1", "Bell 2", "Bell 3", "High shelf"];
+const SHAPES: [(Kind, &str); 6] = [
+    (Kind::HighPass, "Low cut"),
+    (Kind::LowShelf, "Low shelf"),
+    (Kind::Peaking, "Bell"),
+    (Kind::Notch, "Notch"),
+    (Kind::HighShelf, "High shelf"),
+    (Kind::LowPass, "High cut"),
+];
 const BAND_COLORS: [Color32; 6] = [
     Color32::from_rgb(232, 150, 96),
     Color32::from_rgb(196, 214, 98),
@@ -1384,7 +1391,7 @@ fn eq_graph(ui: &mut Ui, p: &mut Params, selected: &mut Option<usize>, on: bool)
 
     let bands = p.bands();
     for (i, &(kind, freq, gain, q)) in bands.iter().enumerate() {
-        let at = pos2(f_to_x(freq), g_to_y(if kind == Kind::HighPass { 0.0 } else { gain }));
+        let at = pos2(f_to_x(freq), g_to_y(if kind.has_gain() { gain } else { 0.0 }));
         let response = ui.interact(Rect::from_center_size(at, Vec2::splat(26.0)), ui.id().with(("band", i)), Sense::click_and_drag());
         if response.dragged() || response.clicked() {
             *selected = Some(i);
@@ -1392,7 +1399,7 @@ fn eq_graph(ui: &mut Ui, p: &mut Params, selected: &mut Option<usize>, on: bool)
         let mut next = (freq, gain, q);
         if let (true, Some(pointer)) = (response.dragged(), response.interact_pointer_pos()) {
             next.0 = x_to_f(pointer.x).clamp(20.0, 18000.0).round();
-            if kind != Kind::HighPass {
+            if kind.has_gain() {
                 next.1 = (y_to_g(pointer.y) * 2.0).round().clamp(-24.0, 24.0) / 2.0;
             }
         }
@@ -1405,19 +1412,21 @@ fn eq_graph(ui: &mut Ui, p: &mut Params, selected: &mut Option<usize>, on: bool)
                 i.smooth_scroll_delta = Vec2::ZERO;
                 notch
             });
-            if scroll != 0.0 && kind == Kind::Peaking {
+            if scroll != 0.0 && kind.has_width() {
                 *selected = Some(i);
                 next.2 = ((q * if scroll > 0.0 { 1.15 } else { 1.0 / 1.15 }).clamp(0.3, 8.0) * 100.0).round() / 100.0;
             }
         }
-        match i {
-            0 => p.eq_hp_f = next.0,
-            1 => (p.eq_ls_f, p.eq_ls_g) = (next.0, next.1),
-            2 => (p.eq_p1_f, p.eq_p1_g, p.eq_p1_q) = next,
-            3 => (p.eq_p2_f, p.eq_p2_g, p.eq_p2_q) = next,
-            4 => (p.eq_p3_f, p.eq_p3_g, p.eq_p3_q) = next,
-            _ => (p.eq_hs_f, p.eq_hs_g) = (next.0, next.1),
-        }
+        p.set_band(i, next.0, next.1, next.2);
+        response.context_menu(|ui| {
+            *selected = Some(i);
+            for (shape, name) in SHAPES {
+                if ui.selectable_label(p.eq_shapes[i] == shape, name).clicked() {
+                    p.eq_shapes[i] = shape;
+                    ui.close_menu();
+                }
+            }
+        });
         let hot = response.hovered() || response.dragged() || *selected == Some(i);
         painter.circle(at, if hot { 8.5 } else { 7.0 }, BAND_COLORS[i].gamma_multiply(if on { 1.0 } else { 0.45 }), Stroke::new(2.0f32, if hot { TEXT } else { CARD }));
         if response.hovered() {
@@ -1425,19 +1434,30 @@ fn eq_graph(ui: &mut Ui, p: &mut Params, selected: &mut Option<usize>, on: bool)
         }
     }
     ui.add_space(4.0);
-    let text = match *selected {
-        Some(i) => {
-            let (kind, freq, gain, q) = p.bands()[i];
-            let mut parts = vec![BAND_NAMES[i].to_string(), format!("{freq:.0} Hz")];
-            if kind != Kind::HighPass {
-                parts.push(format!("{gain:+.1} dB"));
-            }
-            if kind == Kind::Peaking {
-                parts.push(format!("Q {q:.2}"));
-            }
-            RichText::new(parts.join("   \u{00B7}   ")).size(12.5).color(BAND_COLORS[i])
-        }
-        None => RichText::new("Drag the points, scroll on a bell to set its width").size(12.5).color(MUTED),
+    let Some(i) = *selected else {
+        ui.label(RichText::new("Drag the points, scroll on one to set its width, click one to change its shape").size(12.5).color(MUTED));
+        return;
     };
-    ui.label(text);
+    let (kind, freq, gain, q) = p.bands()[i];
+    let mut parts = vec![shape_name(kind).to_string(), format!("{freq:.0} Hz")];
+    if kind.has_gain() {
+        parts.push(format!("{gain:+.1} dB"));
+    }
+    if kind.has_width() {
+        parts.push(format!("Q {q:.2}"));
+    }
+    ui.label(RichText::new(parts.join("   \u{00B7}   ")).size(12.5).color(BAND_COLORS[i]));
+    ui.add_space(6.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+        for (shape, name) in SHAPES {
+            if chip_button(ui, name, kind == shape).clicked() {
+                p.eq_shapes[i] = shape;
+            }
+        }
+    });
+}
+
+fn shape_name(kind: Kind) -> &'static str {
+    SHAPES.iter().find(|(shape, _)| *shape == kind).map_or("Bell", |(_, name)| name)
 }
