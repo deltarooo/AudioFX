@@ -11,6 +11,12 @@ use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_ALL};
 const SPARE_BLOCKS: usize = 2;
 // the queue length is averaged over about this many writes before it is corrected
 const AVERAGE_OVER: f32 = 200.0;
+// a jump in the queue (a late wake-up, a mic that sends bursts) is seen within this many writes
+const NOTICE_OVER: f32 = 20.0;
+// past this many milliseconds too much, the extra goes in a second or two instead of a minute
+const CATCH_UP_MS: usize = 15;
+// a block is shortened by at most this fraction while catching up, a pitch change nobody hears
+const MAX_SQUEEZE: usize = 20;
 const STEADY_BUFFER_MS: usize = 60;
 const STEADY_CHANNELS: usize = 2;
 const FORMAT_FLOAT: u16 = 3;
@@ -26,6 +32,9 @@ pub struct Output {
     period: usize,
     capacity: usize,
     usual_queue: f32,
+    recent_queue: f32,
+    /// Incoming blocks average out to this many frames, some mics send uneven bursts.
+    usual_block: f32,
     block: Vec<f32>,
 }
 
@@ -61,7 +70,7 @@ impl Output {
             let render: IAudioRenderClient = client.GetService()?;
             let capacity = client.GetBufferSize()? as usize;
             client.Start()?;
-            Ok(Output { client, render, rate, channels, period, capacity, usual_queue: 0.0, block: Vec::new() })
+            Ok(Output { client, render, rate, channels, period, capacity, usual_queue: 0.0, recent_queue: 0.0, usual_block: 0.0, block: Vec::new() })
         }
     }
 
@@ -74,8 +83,12 @@ impl Output {
         if mono.is_empty() {
             return Ok(());
         }
+        if self.usual_block == 0.0 {
+            self.usual_block = mono.len() as f32;
+        }
+        self.usual_block += (mono.len() as f32 - self.usual_block) / AVERAGE_OVER;
         // a short period comes with a small buffer, a block still has to fit on top
-        let wanted = (self.period + SPARE_BLOCKS * mono.len()).min(self.capacity.saturating_sub(mono.len()));
+        let wanted = (self.period + SPARE_BLOCKS * self.usual_block as usize).min(self.capacity.saturating_sub(mono.len()));
         let queued = unsafe { self.client.GetCurrentPadding()? } as usize;
         if queued > 2 * wanted {
             return Ok(());
@@ -85,8 +98,10 @@ impl Output {
             // ran dry, or just opened: start over with the wanted amount waiting
             self.block.resize(wanted, 0.0);
             self.usual_queue = wanted as f32;
+            self.recent_queue = wanted as f32;
         }
         self.usual_queue += (queued as f32 - self.usual_queue) / AVERAGE_OVER;
+        self.recent_queue += (queued as f32 - self.recent_queue) / NOTICE_OVER;
         self.block.extend(mono.iter().map(|s| s * volume));
         self.follow_clock(wanted as f32);
 
@@ -104,6 +119,15 @@ impl Output {
     /// The microphone and the output each count time themselves, so the queue slowly
     /// grows or shrinks. One sample less or more per block keeps it in place.
     fn follow_clock(&mut self, wanted: f32) {
+        let extra = self.recent_queue - wanted;
+        let most = self.block.len() / MAX_SQUEEZE;
+        if extra > (self.rate * CATCH_UP_MS / 1000) as f32 && most > 0 {
+            let drop = ((extra / NOTICE_OVER) as usize).clamp(1, most);
+            squeeze(&mut self.block, drop);
+            self.recent_queue -= drop as f32;
+            self.usual_queue = self.usual_queue.min(self.recent_queue);
+            return;
+        }
         let slack = self.period as f32 / 4.0;
         let last = self.block.len() - 1;
         if self.usual_queue > wanted + slack && last > 0 {
@@ -116,6 +140,16 @@ impl Output {
             self.block.insert(last, between);
             self.usual_queue += 1.0;
         }
+    }
+}
+
+/// Takes `count` samples out of a block, spread over it, each one blended into its neighbour.
+fn squeeze(block: &mut Vec<f32>, count: usize) {
+    let len = block.len();
+    for k in (1..=count).rev() {
+        let at = (k * len / (count + 1)).max(1);
+        block[at - 1] = (block[at - 1] + block[at]) / 2.0;
+        block.remove(at);
     }
 }
 
@@ -144,4 +178,17 @@ unsafe fn start_steady(client: &IAudioClient3, rate: usize) -> Result<usize> {
     let flags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
     client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, (STEADY_BUFFER_MS * UNITS_PER_MS) as i64, 0, &format, None)?;
     Ok(period as usize * rate / (1000 * UNITS_PER_MS))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn squeezing_spreads_the_cut_and_keeps_the_ends() {
+        let mut block: Vec<f32> = (0..100).map(|i| i as f32).collect();
+        super::squeeze(&mut block, 5);
+        assert_eq!(block.len(), 95);
+        assert_eq!((block[0], block[94]), (0.0, 99.0));
+        // no jump anywhere bigger than the one blended step
+        assert!(block.windows(2).all(|w| w[1] - w[0] <= 1.5 && w[1] > w[0]));
+    }
 }
