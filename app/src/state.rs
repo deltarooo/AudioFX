@@ -9,18 +9,20 @@ use std::path::PathBuf;
 #[serde(default)]
 pub struct Settings {
     pub enabled: bool,
-    /// Microphone by name, empty for the system default.
+    /// The mic the window is editing, by name, empty for the system default.
     pub input: String,
-    /// The mics that get a one-click button, in the order they were added.
+    /// Every mic added to the window, in the order they were added.
     pub mics: Vec<String>,
+    /// The mics that are mixed into the voice, any number of them at once.
+    pub live_mics: Vec<String>,
+    /// How loud each mic goes into the mix, in dB. Missing means 0.
+    pub mic_volumes: BTreeMap<String, f32>,
     /// Preset and effect settings each mic had when it was last switched away from.
     pub mic_profiles: BTreeMap<String, MicProfile>,
     /// Speakers by name. The first one is made the Windows default, the others play the same.
     pub outputs: Vec<String>,
     pub monitor: bool,
     pub monitor_volume: f32,
-    /// Where "hear myself" plays, empty for the main speaker.
-    pub monitor_output: String,
     /// Mouse back button shares the app under the cursor onto the mic.
     pub share_button: bool,
     /// Apps that play on the music channel instead of the speakers, by program name.
@@ -47,11 +49,12 @@ impl Default for Settings {
             enabled: true,
             input: String::new(),
             mics: Vec::new(),
+            live_mics: Vec::new(),
+            mic_volumes: BTreeMap::new(),
             mic_profiles: BTreeMap::new(),
             outputs: Vec::new(),
             monitor: false,
             monitor_volume: 0.0,
-            monitor_output: String::new(),
             share_button: true,
             music_apps: Vec::new(),
             music_device: String::new(),
@@ -91,7 +94,29 @@ impl Settings {
 
     pub fn remove_mic(&mut self, name: &str) {
         self.mics.retain(|m| m != name);
+        self.live_mics.retain(|m| m != name);
+        self.mic_volumes.remove(name);
         self.mic_profiles.remove(name);
+    }
+
+    pub fn is_live(&self, name: &str) -> bool {
+        self.live_mics.iter().any(|m| m == name)
+    }
+
+    pub fn set_live(&mut self, name: &str, live: bool) {
+        self.live_mics.retain(|m| m != name);
+        if live {
+            self.live_mics.push(name.to_string());
+        }
+    }
+
+    pub fn mic_volume(&self, name: &str) -> f32 {
+        self.mic_volumes.get(name).copied().unwrap_or(0.0)
+    }
+
+    /// The effect settings a mic runs with. The one being edited has them in `params`.
+    pub fn mic_params(&self, name: &str) -> &Params {
+        if name == self.input { &self.params } else { self.mic_profiles.get(name).map_or(&self.params, |p| &p.params) }
     }
 
     /// The preset name shown on a mic's button.
@@ -160,11 +185,18 @@ fn write<T: Serialize>(name: &str, value: &T) {
 
 impl Settings {
     pub fn load() -> Self {
-        let mut s: Settings = read("state.json");
+        let raw: serde_json::Value = read("state.json");
+        let mut s: Settings = serde_json::from_value(raw.clone()).unwrap_or_default();
         // settings from before mic buttons existed
         if s.mics.is_empty() && !s.input.is_empty() {
             let input = s.input.clone();
             s.add_mic(&input);
+        }
+        // from before several mics could be live, the one that was in use stays live
+        if raw.get("live_mics").is_none() {
+            let input = s.input.clone();
+            s.add_mic(&input);
+            s.set_live(&input, true);
         }
         s
     }

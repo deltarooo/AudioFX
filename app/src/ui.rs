@@ -1,22 +1,42 @@
+//! The window, laid out the way the voice travels: mics on the left, the sound of the mic being
+//! edited in the middle, where everything plays on the right.
 use crate::engine::{self, Shared};
 use crate::state::{self, Presets, Settings, Take};
-use eframe::egui::{self, pos2, vec2, Align, Align2, Color32, CornerRadius, FontId, Layout, Rect, RichText, Sense, Stroke, StrokeKind, Ui, Vec2};
+use eframe::egui::{self, pos2, vec2, Align, Align2, Color32, CornerRadius, FontId, Layout, Margin, PopupCloseBehavior, Rect, Response, RichText, Sense, Stroke, StrokeKind, Ui, Vec2};
 use micfx_dsp::{to_db, Biquad, Kind, Params};
-use std::collections::VecDeque;
+use std::collections::BTreeMap;
+use std::ops::RangeInclusive;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const BG: Color32 = Color32::from_rgb(15, 17, 20);
-const CARD: Color32 = Color32::from_rgb(22, 25, 29);
-const CARD_HOVER: Color32 = Color32::from_rgb(28, 32, 37);
-const LINE: Color32 = Color32::from_rgb(40, 45, 52);
-const TEXT: Color32 = Color32::from_rgb(232, 230, 226);
-const MUTED: Color32 = Color32::from_rgb(138, 145, 155);
-const FAINT: Color32 = Color32::from_rgb(52, 58, 66);
-const ACCENT: Color32 = Color32::from_rgb(232, 182, 86);
-const HOT: Color32 = Color32::from_rgb(226, 98, 86);
-const RADIUS: u8 = 10;
+const BG: Color32 = Color32::from_rgb(17, 18, 20);
+const CARD: Color32 = Color32::from_rgb(24, 25, 29);
+const CARD_HOVER: Color32 = Color32::from_rgb(32, 34, 39);
+const PICKED: Color32 = Color32::from_rgb(22, 32, 27);
+const LINE: Color32 = Color32::from_rgb(36, 38, 43);
+const FAINT: Color32 = Color32::from_rgb(58, 60, 66);
+const TEXT: Color32 = Color32::from_rgb(236, 237, 238);
+const MUTED: Color32 = Color32::from_rgb(154, 157, 164);
+const DIM: Color32 = Color32::from_rgb(125, 128, 136);
+const ACCENT: Color32 = Color32::from_rgb(94, 230, 168);
+const ACCENT_BG: Color32 = Color32::from_rgb(31, 58, 46);
+const AMBER: Color32 = Color32::from_rgb(245, 165, 36);
+const HOT: Color32 = Color32::from_rgb(255, 107, 94);
+const STAR: Color32 = Color32::from_rgb(245, 196, 81);
+const RADIUS: u8 = 12;
+
+const MIC_PANEL_WIDTH: f32 = 292.0;
+const OUTPUT_PANEL_WIDTH: f32 = 316.0;
+// below this the effect tiles go in two rows of three
+const SIX_TILES_WIDTH: f32 = 600.0;
+const METER_FLOOR: f32 = -60.0;
+// speech peaks should land in here
+const TARGET_LOW: f32 = -18.0;
+const TARGET_HIGH: f32 = -6.0;
+const TOO_LOUD: f32 = -3.0;
+const MIC_VOLUME: RangeInclusive<f32> = -24.0..=12.0;
+const TAKES_SHOWN: usize = 6;
 
 const BAND_NAMES: [&str; 6] = ["Low cut", "Low shelf", "Bell 1", "Bell 2", "Bell 3", "High shelf"];
 const BAND_COLORS: [Color32; 6] = [
@@ -27,6 +47,91 @@ const BAND_COLORS: [Color32; 6] = [
     Color32::from_rgb(160, 132, 236),
     Color32::from_rgb(232, 120, 196),
 ];
+
+const CABLE_HINT: &str = "In Discord or OBS, choose \"CABLE Output\" as your microphone";
+
+/// The effects in the order the voice goes through them.
+#[derive(Clone, Copy, PartialEq)]
+enum Effect {
+    Denoise,
+    Gate,
+    Eq,
+    Compressor,
+    DeEsser,
+    Limiter,
+}
+
+const EFFECTS: [Effect; 6] = [Effect::Denoise, Effect::Gate, Effect::Eq, Effect::Compressor, Effect::DeEsser, Effect::Limiter];
+
+impl Effect {
+    fn name(self) -> &'static str {
+        match self {
+            Effect::Denoise => "Denoise",
+            Effect::Gate => "Gate",
+            Effect::Eq => "EQ",
+            Effect::Compressor => "Compressor",
+            Effect::DeEsser => "De-esser",
+            Effect::Limiter => "Limiter",
+        }
+    }
+
+    fn hint(self) -> &'static str {
+        match self {
+            Effect::Denoise => "Removes fans, hiss and keyboard noise",
+            Effect::Gate => "Mutes the mic between sentences",
+            Effect::Eq => "Shapes how the voice sounds",
+            Effect::Compressor => "Evens out loud and quiet speech",
+            Effect::DeEsser => "Tames harsh S and SH sounds",
+            Effect::Limiter => "Keeps loud peaks from clipping",
+        }
+    }
+
+    fn switch(self, p: &mut Params) -> &mut bool {
+        match self {
+            Effect::Denoise => &mut p.denoise_on,
+            Effect::Gate => &mut p.gate_on,
+            Effect::Eq => &mut p.eq_on,
+            Effect::Compressor => &mut p.comp_on,
+            Effect::DeEsser => &mut p.deess_on,
+            Effect::Limiter => &mut p.limit_on,
+        }
+    }
+
+    /// The one number a tile shows.
+    fn summary(self, p: &Params) -> String {
+        match self {
+            Effect::Denoise => format!("{:.0} %", p.denoise_strength),
+            Effect::Gate => format!("{:.0} dB", p.gate_threshold),
+            Effect::Eq => if p.advanced() { "Advanced" } else { "Simple" }.to_string(),
+            Effect::Compressor => format!("{:.1}:1", p.comp_ratio),
+            Effect::DeEsser => format!("{:.1} kHz", p.deess_freq / 1000.0),
+            Effect::Limiter => format!("{:.1} dB", p.limit_ceiling),
+        }
+    }
+
+    fn reset(self, p: &mut Params) {
+        let d = Params::default();
+        match self {
+            Effect::Denoise => p.denoise_strength = d.denoise_strength,
+            Effect::Gate => (p.gate_threshold, p.gate_hold) = (d.gate_threshold, d.gate_hold),
+            Effect::Eq => {}
+            Effect::Compressor => (p.comp_threshold, p.comp_ratio, p.comp_makeup) = (d.comp_threshold, d.comp_ratio, d.comp_makeup),
+            Effect::DeEsser => (p.deess_threshold, p.deess_freq) = (d.deess_threshold, d.deess_freq),
+            Effect::Limiter => p.limit_ceiling = d.limit_ceiling,
+        }
+    }
+}
+
+enum MicClick {
+    Edit,
+    Remove,
+}
+
+#[derive(Default)]
+struct SpeakerClick {
+    toggled: bool,
+    starred: bool,
+}
 
 pub struct App {
     shared: Arc<Shared>,
@@ -42,17 +147,20 @@ pub struct App {
     in_db: f32,
     out_db: f32,
     held_db: f32,
-    history: VecDeque<f32>,
-    history_at: Instant,
+    mic_db: BTreeMap<String, f32>,
+    effect: Effect,
     naming: Option<String>,
     selected_band: Option<usize>,
     playing: Option<(String, Arc<AtomicBool>)>,
     record_started: Option<Instant>,
+    logo: egui::TextureHandle,
 }
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, shared: Arc<Shared>) -> Self {
         style(&cc.egui_ctx);
+        let size = crate::system::ICON_SIZE as usize;
+        let logo = cc.egui_ctx.load_texture("logo", egui::ColorImage::from_rgba_unmultiplied([size, size], &crate::icon::draw(size as u32)), egui::TextureOptions::LINEAR);
         let settings = shared.settings.lock().unwrap().clone();
         App {
             shared,
@@ -68,12 +176,13 @@ impl App {
             in_db: -120.0,
             out_db: -120.0,
             held_db: -120.0,
-            history: VecDeque::new(),
-            history_at: Instant::now(),
+            mic_db: BTreeMap::new(),
+            effect: Effect::Eq,
             naming: None,
             selected_band: None,
             playing: None,
             record_started: None,
+            logo,
         }
     }
 
@@ -82,16 +191,22 @@ impl App {
         self.in_db = fall(self.in_db, to_db(Shared::take_peak(&self.shared.in_peak)));
         self.out_db = fall(self.out_db, to_db(Shared::take_peak(&self.shared.out_peak)));
         self.held_db = self.out_db.max(self.held_db - 0.35);
-        if self.history_at.elapsed() > Duration::from_millis(60) {
-            self.history_at = Instant::now();
-            self.history.push_back(self.out_db);
-            while self.history.len() > 140 {
-                self.history.pop_front();
-            }
+        let peaks = self.shared.take_mic_peaks();
+        for level in self.mic_db.values_mut() {
+            *level -= 1.5;
+        }
+        for (name, peak) in peaks {
+            let level = self.mic_db.entry(name).or_insert(-120.0);
+            *level = level.max(to_db(peak));
         }
         if self.devices_at.elapsed() > Duration::from_secs(3) {
             self.devices_at = Instant::now();
-            self.inputs = engine::inputs();
+            let inputs = engine::inputs();
+            if inputs != self.inputs {
+                // a live mic that was missing may be back, the audio thread looks again
+                self.inputs = inputs;
+                self.shared.version.fetch_add(1, Ordering::Release);
+            }
             self.outputs = engine::outputs();
             self.window_apps = window_apps();
         }
@@ -116,8 +231,8 @@ impl App {
             }
             return;
         }
-        // a mic switch brings its own preset along, that is not an edit
-        if self.settings.params != before.params && self.settings.preset == before.preset && self.settings.input == before.input {
+        // a mic switch brings its own preset along and gain or gate aren't part of one, neither is an edit
+        if !self.settings.params.same_tone(&before.params) && self.settings.preset == before.preset && self.settings.input == before.input {
             self.settings.preset.clear();
         }
         *self.shared.settings.lock().unwrap() = self.settings.clone();
@@ -140,54 +255,16 @@ impl eframe::App for App {
         }
         self.tick();
         let before = self.settings.clone();
-        egui::CentralPanel::default().frame(egui::Frame::new().fill(BG).inner_margin(26)).show(ctx, |ui| {
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                self.header(ui);
-                ui.add_space(14.0);
-                divider(ui);
-                ui.add_space(18.0);
-                let total = ui.available_width();
-                let right = (total * 0.36).clamp(330.0, 420.0);
-                // the two gaps the row adds on its own, and room for the scroll bar
-                let left = total - right - 30.0 - 2.0 * ui.spacing().item_spacing.x - 14.0;
-                ui.horizontal_top(|ui| {
-                    ui.allocate_ui_with_layout(vec2(left, 0.0), Layout::top_down(Align::Min), |ui| {
-                        ui.set_width(left);
-                        self.presets_section(ui);
-                        ui.add_space(22.0);
-                        self.tone_section(ui);
-                        ui.add_space(22.0);
-                        self.dynamics_section(ui);
-                    });
-                    ui.add_space(30.0);
-                    ui.allocate_ui_with_layout(vec2(right, 0.0), Layout::top_down(Align::Min), |ui| {
-                        ui.set_width(right);
-                        self.voice_section(ui);
-                        ui.add_space(22.0);
-                        self.takes_section(ui);
-                        ui.add_space(22.0);
-                        self.headphones_section(ui);
-                        ui.add_space(22.0);
-                        self.music_section(ui);
-                    });
-                });
-                ui.add_space(16.0);
-                divider(ui);
-                ui.add_space(10.0);
-                ui.horizontal(|ui| {
-                    dot(ui, if self.shared.running.load(Ordering::Relaxed) { ACCENT } else { FAINT });
-                    ui.label(RichText::new(self.shared.status.lock().unwrap().clone()).color(MUTED).size(12.5));
-                    for problem in [self.shared.speaker_status.lock().unwrap().clone(), share_problem(), music_problem()] {
-                        if !problem.is_empty() {
-                            ui.add_space(10.0);
-                            ui.label(RichText::new(problem).color(HOT).size(12.5));
-                        }
-                    }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(RichText::new("In Discord or OBS, choose \"CABLE Output\" as your microphone").color(MUTED).size(12.5));
-                    });
-                });
-            });
+        let panel = |x: i8, y: i8| egui::Frame::new().fill(BG).inner_margin(Margin::symmetric(x, y));
+        egui::TopBottomPanel::top("header").exact_height(60.0).frame(panel(20, 0)).show(ctx, |ui| self.header(ui));
+        egui::SidePanel::left("mics").exact_width(MIC_PANEL_WIDTH).resizable(false).frame(panel(16, 20)).show(ctx, |ui| {
+            egui::ScrollArea::vertical().id_salt("mics").auto_shrink([false, false]).show(ui, |ui| self.mics_panel(ui));
+        });
+        egui::SidePanel::right("outputs").exact_width(OUTPUT_PANEL_WIDTH).resizable(false).frame(panel(16, 20)).show(ctx, |ui| {
+            egui::ScrollArea::vertical().id_salt("outputs").auto_shrink([false, false]).show(ui, |ui| self.outputs_panel(ui));
+        });
+        egui::CentralPanel::default().frame(panel(24, 20)).show(ctx, |ui| {
+            egui::ScrollArea::vertical().id_salt("sound").auto_shrink([false, false]).show(ui, |ui| self.sound_panel(ui));
         });
         self.commit(&before);
         ctx.request_repaint_after(Duration::from_millis(33));
@@ -196,153 +273,233 @@ impl eframe::App for App {
 
 impl App {
     fn header(&mut self, ui: &mut Ui) {
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("AudioFX").size(24.0).strong().color(TEXT));
-            ui.add_space(10.0);
-            dot(ui, if self.shared.running.load(Ordering::Relaxed) { ACCENT } else { FAINT });
-            ui.add_space(6.0);
-            let mut pick = self.settings.input.clone();
-            let shown = if pick.is_empty() { "System default microphone".to_string() } else { pick.clone() };
-            egui::ComboBox::from_id_salt("input").width(300.0).selected_text(RichText::new(shown).color(TEXT)).show_ui(ui, |ui| {
-                ui.selectable_value(&mut pick, String::new(), "System default microphone");
-                for name in self.inputs.clone() {
-                    ui.selectable_value(&mut pick, name.clone(), name);
-                }
-            });
-            if pick != self.settings.input {
-                self.settings.switch_mic(&pick);
-            }
+        ui.horizontal_centered(|ui| {
+            ui.add(egui::Image::new(&self.logo).fit_to_exact_size(Vec2::splat(26.0)));
+            ui.label(RichText::new("AudioFX").size(17.0).strong().color(TEXT));
+            ui.add_space(8.0);
+            self.status_pill(ui);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                toggle(ui, &mut self.settings.enabled, true);
-                ui.add_space(8.0);
-                ui.label(RichText::new(if self.settings.enabled { "Processing" } else { "Off" }).color(MUTED));
-                ui.add_space(18.0);
-                self.speaker_picker(ui);
+                toggle(ui, &mut self.settings.enabled, true).on_hover_text("Turns AudioFX off, nothing reaches the cable then");
+                ui.add_space(4.0);
+                self.settings_menu(ui);
                 if let Some(app) = sharing() {
-                    ui.add_space(12.0);
-                    if share_pill(ui, &app) {
+                    ui.add_space(8.0);
+                    if share_pill(ui, &app).on_hover_text("The mouse back button shares the app under the cursor. Click to stop.").clicked() {
                         stop_sharing();
                     }
                 }
             });
         });
-        if !self.settings.mics.is_empty() {
-            ui.add_space(10.0);
-            self.mic_buttons(ui);
-        }
     }
 
-    /// One button per mic, so switching is one click. Each keeps its own preset.
-    fn mic_buttons(&mut self, ui: &mut Ui) {
-        let mut switch = None;
-        let mut remove = None;
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
-            for name in self.settings.mics.clone() {
-                let active = name == self.settings.input;
-                let connected = name.is_empty() || self.inputs.contains(&name);
-                let (clicked, removed) = mic_button(ui, &short_name(&name), &self.settings.mic_preset(&name), active, connected);
-                if removed {
-                    remove = Some(name);
-                } else if clicked && !active {
-                    switch = Some(name);
-                }
+    /// "Live" when all is well, otherwise the first problem. The details are in the hover.
+    fn status_pill(&self, ui: &mut Ui) {
+        let running = self.shared.running.load(Ordering::Relaxed);
+        let status = self.shared.status.lock().unwrap().clone();
+        let problems: Vec<String> = [self.shared.speaker_status.lock().unwrap().clone(), share_problem(), music_problem()].into_iter().filter(|p| !p.is_empty()).collect();
+        let (text, color) = if let Some(problem) = problems.first() {
+            (problem.clone(), HOT)
+        } else if !self.settings.enabled {
+            ("Off".to_string(), MUTED)
+        } else if running {
+            ("Live".to_string(), ACCENT)
+        } else {
+            (status.clone(), AMBER)
+        };
+        let mut hover = vec![status];
+        hover.extend(problems);
+        hover.push(CABLE_HINT.to_string());
+        pill(ui, &text, color).on_hover_text(hover.join("\n\n"));
+    }
+
+    fn settings_menu(&mut self, ui: &mut Ui) {
+        let response = menu_icon_button(ui).on_hover_text("Settings");
+        let id = ui.make_persistent_id("settings_menu");
+        if response.clicked() {
+            ui.memory_mut(|m| m.toggle_popup(id));
+        }
+        egui::popup_below_widget(ui, id, &response, PopupCloseBehavior::CloseOnClickOutside, |ui| {
+            ui.set_min_width(280.0);
+            let s = &mut self.settings;
+            menu_toggle(ui, "Start with Windows", &mut s.autostart);
+            menu_toggle(ui, "Share apps with the mouse back button", &mut s.share_button);
+            ui.add_space(4.0);
+            if link(ui, "Open the takes folder", TEXT) {
+                crate::system::open_folder(&state::takes_dir());
             }
         });
-        if let Some(name) = switch {
+    }
+
+    fn mics_panel(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            section_label(ui, "MICS");
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(RichText::new(format!("{} live", self.settings.live_mics.len())).size(12.0).color(MUTED))
+                    .on_hover_text("Every live mic is mixed into your voice. Click a mic to change its sound.");
+            });
+        });
+        ui.add_space(10.0);
+        let mut edit = None;
+        let mut remove = None;
+        for name in self.settings.mics.clone() {
+            match self.mic_card(ui, &name) {
+                Some(MicClick::Edit) => edit = Some(name),
+                Some(MicClick::Remove) => remove = Some(name),
+                None => {}
+            }
+            ui.add_space(8.0);
+        }
+        if let Some(name) = edit {
             self.settings.switch_mic(&name);
         }
         if let Some(name) = remove {
             self.settings.remove_mic(&name);
         }
+        self.add_mic_button(ui);
     }
 
-    /// The main speaker becomes the Windows default, ticked extras play the same sound.
-    fn speaker_picker(&mut self, ui: &mut Ui) {
-        let main = self.settings.main_output().to_string();
-        let extras = self.settings.outputs.len().saturating_sub(1);
-        let mut shown = if main.is_empty() { "Pick a speaker".to_string() } else { short_name(&main) };
-        if extras > 0 {
-            shown = format!("{shown}  +{extras}");
-        }
-        let mut outputs = self.settings.outputs.clone();
-        egui::ComboBox::from_id_salt("speakers").width(250.0).selected_text(RichText::new(shown).color(TEXT)).show_ui(ui, |ui| {
-            ui.set_min_width(320.0);
-            ui.label(RichText::new("PLAYS EVERYTHING").size(11.0).strong().color(MUTED));
-            for name in &self.outputs {
-                if ui.selectable_label(*name == main, short_name(name)).clicked() {
-                    outputs.retain(|o| o != name);
-                    outputs.insert(0, name.clone());
+    /// Click to edit its sound, Live puts it in the mix, the slider sets how loud it is in there.
+    fn mic_card(&mut self, ui: &mut Ui, name: &str) -> Option<MicClick> {
+        let editing = name == self.settings.input;
+        let connected = name.is_empty() || self.inputs.iter().any(|i| i == name);
+        let live = self.settings.is_live(name);
+        let level = if live { self.mic_db.get(name).copied().unwrap_or(-120.0) } else { -120.0 };
+        let mut click = None;
+        egui::Frame::new()
+            .fill(if editing { PICKED } else { CARD })
+            .stroke(Stroke::new(1.0f32, if editing { ACCENT } else { LINE }))
+            .corner_radius(CornerRadius::same(RADIUS))
+            .inner_margin(12)
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 50.0), Sense::click());
+                let painter = ui.painter().clone();
+                let fade = if connected { 1.0 } else { 0.45 };
+                let icon = Rect::from_min_size(rect.min, Vec2::splat(32.0));
+                painter.rect_filled(icon, 9, LINE);
+                mic_glyph(&painter, icon.center(), if live && connected { ACCENT } else { DIM });
+                let names = painter.with_clip_rect(rect.with_max_x(rect.right() - 22.0));
+                names.text(rect.min + vec2(44.0, 0.0), Align2::LEFT_TOP, short_name(name), FontId::proportional(14.5), TEXT.gamma_multiply(fade));
+                let under = if connected { self.settings.mic_preset(name) } else { "Not connected".into() };
+                names.text(rect.min + vec2(44.0, 19.0), Align2::LEFT_TOP, under, FontId::proportional(12.0), MUTED);
+                level_bar(&painter, Rect::from_min_size(pos2(rect.left(), rect.bottom() - 6.0), vec2(rect.width(), 6.0)), level);
+
+                let mut removed = false;
+                if !editing && response.hovered() {
+                    let x = Rect::from_center_size(rect.right_top() + vec2(-8.0, 8.0), Vec2::splat(16.0));
+                    let over = ui.rect_contains_pointer(x);
+                    cross(&painter, x.center(), 3.5, if over { HOT } else { MUTED });
+                    removed = over && response.clicked();
                 }
-            }
-            ui.add_space(6.0);
-            ui.label(RichText::new("ALSO PLAYS ON").size(11.0).strong().color(MUTED));
-            for name in self.outputs.iter().filter(|n| **n != main) {
-                let mut on = outputs.contains(name);
-                if ui.checkbox(&mut on, short_name(name)).changed() {
-                    if on {
-                        outputs.push(name.clone());
-                    } else {
-                        outputs.retain(|o| o != name);
+                if removed {
+                    click = Some(MicClick::Remove);
+                } else if response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && !editing {
+                    click = Some(MicClick::Edit);
+                }
+
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    let hint = if live { "Take out of the mix" } else { "Put in the mix" };
+                    if live_pill(ui, live).on_hover_text(hint).clicked() {
+                        self.settings.set_live(name, !live);
                     }
+                    if live {
+                        let mut volume = self.settings.mic_volume(name);
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.add_sized([52.0, 20.0], egui::Label::new(RichText::new(format!("{volume:+.0} dB")).font(FontId::monospace(11.5)).color(MUTED)).halign(Align::Max));
+                            if plain_slider(ui, &mut volume, MIC_VOLUME, 0.5, true) {
+                                self.settings.mic_volumes.insert(name.to_string(), volume);
+                            }
+                        });
+                    }
+                });
+            });
+        click
+    }
+
+    fn add_mic_button(&mut self, ui: &mut Ui) {
+        let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::click());
+        let ink = if response.hovered() { TEXT } else { MUTED };
+        dashed_rect(ui.painter(), rect, if response.hovered() { MUTED } else { FAINT });
+        ui.painter().text(rect.center(), Align2::CENTER_CENTER, "+   Add mic", FontId::proportional(13.0), ink);
+        let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+        let id = ui.make_persistent_id("add_mic");
+        if response.clicked() {
+            ui.memory_mut(|m| m.toggle_popup(id));
+        }
+        egui::popup_below_widget(ui, id, &response, PopupCloseBehavior::CloseOnClickOutside, |ui| {
+            ui.set_min_width(rect.width());
+            let candidates: Vec<String> = std::iter::once(String::new()).chain(self.inputs.iter().cloned()).filter(|n| !self.settings.mics.contains(n)).collect();
+            if candidates.is_empty() {
+                ui.label(RichText::new("Every connected mic is added").color(MUTED));
+            }
+            for name in candidates {
+                let label = if name.is_empty() { "System default mic".to_string() } else { name.clone() };
+                if ui.selectable_label(false, label).clicked() {
+                    self.settings.switch_mic(&name);
+                    self.settings.set_live(&name, true);
+                    ui.memory_mut(|m| m.close_popup());
                 }
             }
         });
-        self.settings.outputs = outputs;
     }
 
-    fn presets_section(&mut self, ui: &mut Ui) {
-        let label = if self.naming.is_some() { "Cancel" } else { "Save current..." };
-        if section_title(ui, "PRESETS", Some(label)) {
-            self.naming = if self.naming.is_some() { None } else { Some(String::new()) };
-        }
-        ui.add_space(10.0);
-        let mut save = None;
-        if let Some(name) = &mut self.naming {
-            ui.horizontal(|ui| {
-                let field = ui.add(egui::TextEdit::singleline(name).hint_text("Preset name").char_limit(24).desired_width(ui.available_width() - 90.0));
-                let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                if (ui.button("Save").clicked() || enter) && !name.trim().is_empty() {
-                    save = Some(name.trim().to_string());
-                }
-                if !field.has_focus() && name.is_empty() {
-                    field.request_focus();
-                }
-            });
-            ui.add_space(10.0);
-        }
-        if let Some(name) = save {
-            if !Params::factory().iter().any(|(n, _)| *n == name) {
-                self.presets.insert(name.clone(), self.settings.params.clone());
-                state::save_presets(&self.presets);
-                self.settings.preset = name;
+    fn sound_panel(&mut self, ui: &mut Ui) {
+        let name = self.settings.input.clone();
+        let connected = name.is_empty() || self.inputs.contains(&name);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(short_name(&name)).size(20.0).strong().color(TEXT));
+            let note = if !connected { "Not connected" } else if !self.settings.is_live(&name) { "Not live, nobody hears it" } else { "" };
+            if !note.is_empty() {
+                ui.label(RichText::new(note).size(12.5).color(AMBER));
             }
-            self.naming = None;
-        }
+        });
+        ui.add_space(12.0);
+        self.preset_row(ui);
+        ui.add_space(16.0);
+        self.level_card(ui);
+        ui.add_space(20.0);
+        self.effect_tiles(ui);
+        ui.add_space(4.0);
+        self.effect_detail(ui);
+    }
 
+    fn preset_row(&mut self, ui: &mut Ui) {
         let mut pick: Option<(String, Params, bool)> = None;
         let mut remove = None;
+        let mut start_naming = false;
         ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(10.0, 10.0);
+            ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
             for (name, preset) in Params::factory() {
-                if preset_card(ui, name, "Factory", &preset, self.settings.preset == name, false).0 {
+                if chip_button(ui, name, self.settings.preset == name).on_hover_text("Built in").clicked() {
                     pick = Some((name.to_string(), preset, true));
                 }
             }
             for (name, preset) in &self.presets {
-                let (clicked, removed) = preset_card(ui, name, "Saved", preset, self.settings.preset == *name, true);
-                if removed {
-                    remove = Some(name.clone());
-                } else if clicked {
+                let response = chip_button(ui, name, self.settings.preset == *name).on_hover_text("Yours. Right-click to delete.");
+                if response.clicked() {
                     pick = Some((name.clone(), preset.clone(), false));
                 }
+                response.context_menu(|ui| {
+                    if ui.button("Delete").clicked() {
+                        remove = Some(name.clone());
+                        ui.close_menu();
+                    }
+                });
+            }
+            if self.naming.is_none() && round_add_button(ui).on_hover_text("Save the current sound as a preset").clicked() {
+                start_naming = true;
             }
         });
+        if start_naming {
+            self.naming = Some(String::new());
+        }
+        self.preset_name_field(ui);
         if let Some((name, preset, factory)) = pick {
             if factory {
                 self.settings.params.apply_factory(&preset);
             } else {
-                self.settings.params = preset;
+                self.settings.params.apply_preset(&preset);
             }
             self.settings.preset = name;
         }
@@ -355,207 +512,165 @@ impl App {
         }
     }
 
-    fn tone_section(&mut self, ui: &mut Ui) {
-        section_title(ui, "TONE", None);
+    fn preset_name_field(&mut self, ui: &mut Ui) {
+        let Some(name) = &mut self.naming else { return };
+        let mut save = None;
+        let mut cancel = false;
         ui.add_space(10.0);
-        card(ui, |ui| {
-            let p = &mut self.settings.params;
-            ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    ui.label(RichText::new("Equalizer").size(15.0).strong().color(TEXT));
-                    let hint = if p.advanced() { "Drag the points, scroll on a bell to set its width" } else { "Shapes how the voice sounds" };
-                    ui.label(RichText::new(hint).size(12.5).color(MUTED));
-                });
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    toggle(ui, &mut p.eq_on, false);
-                    ui.add_space(12.0);
-                    let mut advanced = p.advanced();
-                    segmented(ui, &mut advanced, "Simple", "Advanced");
-                    p.eq_mode = if advanced { "advanced".into() } else { "simple".into() };
-                });
-            });
-            ui.add_space(10.0);
-            divider(ui);
-            ui.add_space(8.0);
-            let on = p.eq_on;
-            if p.advanced() {
-                eq_graph(ui, p, &mut self.selected_band, on);
-            } else {
-                slider(ui, "Low cut", "Removes rumble", &mut p.eq_lowcut, 40.0..=200.0, 5.0, |v| format!("{v:.0} Hz"), on, true);
-                for (label, hint, value) in [
-                    ("Body", "Low-end weight", &mut p.eq_body),
-                    ("Mud", "Boxy low mids", &mut p.eq_mud),
-                    ("Presence", "Clarity of speech", &mut p.eq_presence),
-                    ("Air", "Top-end shine", &mut p.eq_air),
-                ] {
-                    slider(ui, label, hint, value, -9.0..=9.0, 0.5, |v| format!("{v:+.1} dB"), on, true);
-                }
-            }
-        });
-    }
-
-    fn dynamics_section(&mut self, ui: &mut Ui) {
-        section_title(ui, "DYNAMICS", None);
-        ui.add_space(10.0);
-        let d = Params::default();
-        card(ui, |ui| {
-            let p = &mut self.settings.params;
-
-            if stage(ui, "Denoise", "Removes fans, hiss and keyboard noise", &mut p.denoise_on, p.denoise_strength != d.denoise_strength) {
-                p.denoise_strength = d.denoise_strength;
-            }
-            slider(ui, "Strength", "", &mut p.denoise_strength, 0.0..=95.0, 5.0, |v| format!("{v:.0} %"), p.denoise_on, false);
-            stage_gap(ui);
-
-            if stage(ui, "Gate", "Mutes the mic between sentences", &mut p.gate_on, p.gate_threshold != d.gate_threshold) {
-                p.gate_threshold = d.gate_threshold;
-            }
-            slider(ui, "Threshold", "", &mut p.gate_threshold, -70.0..=-10.0, 1.0, |v| format!("{v:.0} dB"), p.gate_on, false);
-            stage_gap(ui);
-
-            let changed = p.comp_threshold != d.comp_threshold || p.comp_ratio != d.comp_ratio || p.comp_makeup != d.comp_makeup;
-            if stage(ui, "Compressor", "Evens out loud and quiet speech", &mut p.comp_on, changed) {
-                (p.comp_threshold, p.comp_ratio, p.comp_makeup) = (d.comp_threshold, d.comp_ratio, d.comp_makeup);
-            }
-            slider(ui, "Threshold", "", &mut p.comp_threshold, -30.0..=0.0, 1.0, |v| format!("{v:.0} dB"), p.comp_on, false);
-            slider(ui, "Ratio", "", &mut p.comp_ratio, 1.0..=10.0, 0.5, |v| format!("{v:.1}:1"), p.comp_on, false);
-            slider(ui, "Makeup", "", &mut p.comp_makeup, 0.0..=18.0, 0.5, |v| format!("{v:+.1} dB"), p.comp_on, false);
-            stage_gap(ui);
-
-            if stage(ui, "De-esser", "Tames harsh S and SH sounds", &mut p.deess_on, p.deess_threshold != d.deess_threshold || p.deess_freq != d.deess_freq) {
-                (p.deess_threshold, p.deess_freq) = (d.deess_threshold, d.deess_freq);
-            }
-            slider(ui, "Threshold", "", &mut p.deess_threshold, -30.0..=0.0, 1.0, |v| format!("{v:.0} dB"), p.deess_on, false);
-            slider(ui, "Frequency", "", &mut p.deess_freq, 3000.0..=10000.0, 250.0, |v| format!("{v:.0} Hz"), p.deess_on, false);
-            stage_gap(ui);
-
-            if stage(ui, "Limiter", "Keeps loud peaks from clipping", &mut p.limit_on, p.limit_ceiling != d.limit_ceiling) {
-                p.limit_ceiling = d.limit_ceiling;
-            }
-            slider(ui, "Ceiling", "", &mut p.limit_ceiling, -12.0..=0.0, 0.5, |v| format!("{v:.1} dB"), p.limit_on, false);
-        });
-    }
-
-    fn voice_section(&mut self, ui: &mut Ui) {
-        section_title(ui, "VOICE TEST", None);
-        ui.add_space(10.0);
-        let running = self.shared.running.load(Ordering::Relaxed);
-        let live = running && self.held_db > -90.0;
-        card(ui, |ui| {
-            let verdict = if !running { ("Off", FAINT) } else if !live { ("Silent", FAINT) } else if self.held_db > -3.0 { ("Too hot", HOT) } else if self.held_db >= -18.0 { ("In target range", ACCENT) } else { ("Too quiet", MUTED) };
-            ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    ui.label(RichText::new("Peak").size(12.5).color(MUTED));
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        let number = if live { format!("{:.1}", self.held_db) } else { "--.-".into() };
-                        ui.label(RichText::new(number).font(FontId::monospace(34.0)).color(TEXT));
-                        ui.label(RichText::new("dBFS").size(12.5).color(MUTED));
-                    });
-                });
-                ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-                    ui.label(RichText::new(verdict.0).size(13.0).strong().color(if verdict.1 == HOT { HOT } else { TEXT }));
-                    dot(ui, verdict.1);
-                });
-            });
-            ui.add_space(8.0);
-            history_plot(ui, &self.history);
-            ui.add_space(10.0);
-            meter(ui, "IN", self.in_db, running);
-            ui.add_space(4.0);
-            meter(ui, "OUT", self.out_db, running);
-        });
-        ui.add_space(14.0);
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Input gain").size(15.0).strong().color(TEXT));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.label(RichText::new(format!("{:+.1} dB", self.settings.params.gain)).color(MUTED));
+            let field = ui.add(egui::TextEdit::singleline(name).hint_text("Preset name").char_limit(24).desired_width(220.0));
+            let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if (ui.button("Save").clicked() || enter) && !name.trim().is_empty() {
+                save = Some(name.trim().to_string());
+            }
+            cancel = link(ui, "Cancel", TEXT) || ui.input(|i| i.key_pressed(egui::Key::Escape));
+            if !field.has_focus() && name.is_empty() {
+                field.request_focus();
+            }
+        });
+        if let Some(name) = save {
+            if !Params::factory().iter().any(|(n, _)| *n == name) {
+                self.presets.insert(name.clone(), self.settings.params.tone());
+                state::save_presets(&self.presets);
+                self.settings.preset = name;
+            }
+            self.naming = None;
+        } else if cancel {
+            self.naming = None;
+        }
+    }
+
+    fn level_card(&mut self, ui: &mut Ui) {
+        let running = self.shared.running.load(Ordering::Relaxed);
+        let heard = running && self.held_db > -90.0;
+        card(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Level").size(13.5).strong().color(TEXT)).on_hover_text("Talk normally. Your loudest words should land in the green band.");
+                ui.add_space(4.0);
+                let (verdict, color) = if !heard {
+                    ("", MUTED)
+                } else if self.held_db > TOO_LOUD {
+                    ("Too loud", HOT)
+                } else if self.held_db >= TARGET_LOW {
+                    ("Good", ACCENT)
+                } else {
+                    ("Quiet", AMBER)
+                };
+                let number = if heard { format!("{:.1} dB", self.held_db) } else { "--".into() };
+                ui.label(RichText::new(number).font(FontId::monospace(13.0)).color(color));
+                ui.label(RichText::new(verdict).size(12.5).color(color));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    self.takes_button(ui);
+                    self.test_button(ui, running);
+                });
+            });
+            ui.add_space(10.0);
+            level_meter(ui, self.out_db, running);
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                ui.add_sized([40.0, 20.0], egui::Label::new(RichText::new("Gain").size(12.5).color(MUTED)).halign(Align::Min))
+                    .on_hover_text("How loud the mic comes in, before any effect");
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.add_sized([70.0, 20.0], egui::Label::new(RichText::new(format!("{:+.1} dB", self.settings.params.gain)).font(FontId::monospace(12.0)).color(MUTED)).halign(Align::Max));
+                    plain_slider(ui, &mut self.settings.params.gain, -12.0..=40.0, 0.5, true);
+                });
             });
         });
-        plain_slider(ui, &mut self.settings.params.gain, -12.0..=40.0, 0.5, true);
-        ui.label(RichText::new("Aim for speech peaks inside the shaded band").size(12.5).color(MUTED));
-        ui.add_space(12.0);
+    }
 
+    fn test_button(&mut self, ui: &mut Ui, running: bool) {
         let recording = self.shared.recording.load(Ordering::Relaxed);
-        let text = if recording {
-            let secs = self.record_started.map_or(0, |t| t.elapsed().as_secs());
-            format!("Stop   0:{secs:02}")
-        } else {
-            "Record test".to_string()
-        };
-        let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::click());
-        let fill = if !running { FAINT } else if recording { Color32::from_rgb(92, 40, 36) } else if response.hovered() { Color32::from_rgb(242, 196, 110) } else { ACCENT };
-        ui.painter().rect_filled(rect, CornerRadius::same(RADIUS), fill);
-        let ink = if recording { TEXT } else { BG };
-        let label = ui.painter().text(rect.center() + vec2(10.0, 0.0), Align2::CENTER_CENTER, text, FontId::proportional(15.0), ink);
-        let mark = pos2(label.left() - 16.0, rect.center().y);
+        let text = if recording { format!("Stop  0:{:02}", self.record_started.map_or(0, |t| t.elapsed().as_secs())) } else { "Test".to_string() };
+        let width = ui.fonts(|f| f.layout_no_wrap(text.clone(), FontId::proportional(12.5), TEXT).size().x) + 40.0;
+        let (rect, response) = ui.allocate_exact_size(vec2(width, 30.0), Sense::click());
+        let fill = if recording { Color32::from_rgb(58, 31, 28) } else if response.hovered() { CARD_HOVER } else { Color32::TRANSPARENT };
+        ui.painter().rect(rect, CornerRadius::same(15), fill, Stroke::new(1.0f32, if recording { HOT } else { FAINT }), StrokeKind::Inside);
+        let mark = rect.left_center() + vec2(16.0, 0.0);
         if recording {
-            ui.painter().rect_filled(Rect::from_center_size(mark, Vec2::splat(10.0)), 2, ink);
+            ui.painter().rect_filled(Rect::from_center_size(mark, Vec2::splat(8.0)), 2, HOT);
         } else {
-            ui.painter().circle_filled(mark, 5.5, ink);
+            ui.painter().circle_filled(mark, 4.5, HOT);
         }
-        if response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && running {
+        ui.painter().text(rect.left_center() + vec2(28.0, 0.0), Align2::LEFT_CENTER, text, FontId::proportional(12.5), if running { TEXT } else { DIM });
+        let hint = format!("Records what others hear, up to {:.0} seconds", engine::MAX_TAKE_SECONDS);
+        if response.on_hover_text(hint).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && running {
             self.shared.recording.store(!recording, Ordering::Relaxed);
             self.record_started = if recording { None } else { Some(Instant::now()) };
         }
     }
 
-    fn takes_section(&mut self, ui: &mut Ui) {
-        if section_title(ui, &format!("TAKES   {}", self.takes.len()), Some("Open folder")) {
-            crate::system::open_folder(&state::takes_dir());
+    fn takes_button(&mut self, ui: &mut Ui) {
+        let text = self.takes.len().to_string();
+        let width = ui.fonts(|f| f.layout_no_wrap(text.clone(), FontId::proportional(12.5), TEXT).size().x) + 36.0;
+        let (rect, response) = ui.allocate_exact_size(vec2(width, 30.0), Sense::click());
+        ui.painter().rect(rect, CornerRadius::same(15), if response.hovered() { CARD_HOVER } else { Color32::TRANSPARENT }, Stroke::new(1.0f32, FAINT), StrokeKind::Inside);
+        play_glyph(ui.painter(), rect.left_center() + vec2(15.0, 0.0), 4.5, MUTED);
+        ui.painter().text(rect.left_center() + vec2(25.0, 0.0), Align2::LEFT_CENTER, text, FontId::proportional(12.5), MUTED);
+        let response = response.on_hover_text("Your test takes").on_hover_cursor(egui::CursorIcon::PointingHand);
+        let id = ui.make_persistent_id("takes");
+        if response.clicked() {
+            ui.memory_mut(|m| m.toggle_popup(id));
         }
-        ui.add_space(8.0);
+        egui::popup_below_widget(ui, id, &response, PopupCloseBehavior::CloseOnClickOutside, |ui| {
+            ui.set_min_width(380.0);
+            self.takes_list(ui);
+        });
+    }
+
+    fn takes_list(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            section_label(ui, "TAKES");
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if link(ui, "Open folder", TEXT) {
+                    crate::system::open_folder(&state::takes_dir());
+                }
+            });
+        });
+        ui.add_space(6.0);
         if self.takes.is_empty() {
-            ui.label(RichText::new(format!("Record a short test to hear what others will hear. Takes stop at {:.0} seconds.", engine::MAX_TAKE_SECONDS)).size(12.5).color(MUTED));
+            ui.label(RichText::new("No takes yet. Press Test and say something.").size(12.5).color(MUTED));
             return;
         }
         let mut trash = None;
-        {
-            // the newest few, the rest are in the folder
-            for (i, take) in self.takes.iter().enumerate().take(6) {
-                let current = self.playing.as_ref().map_or(false, |(f, _)| *f == take.file);
-                ui.horizontal(|ui| {
-                    let (rect, response) = ui.allocate_exact_size(Vec2::splat(34.0), Sense::click());
-                    let color = if current { ACCENT } else { LINE };
-                    ui.painter().circle(rect.center(), 16.0, if response.hovered() || current { CARD_HOVER } else { Color32::TRANSPARENT }, Stroke::new(1.0, color));
-                    let c = rect.center();
+        // the newest few, the rest are in the folder
+        for (i, take) in self.takes.iter().enumerate().take(TAKES_SHOWN) {
+            let current = self.playing.as_ref().map_or(false, |(f, _)| *f == take.file);
+            ui.horizontal(|ui| {
+                let (rect, response) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::click());
+                let c = rect.center();
+                ui.painter().circle(c, 15.0, if response.hovered() || current { CARD_HOVER } else { Color32::TRANSPARENT }, Stroke::new(1.0f32, if current { ACCENT } else { LINE }));
+                if current {
+                    ui.painter().rect_filled(Rect::from_center_size(c, Vec2::splat(9.0)), 2, ACCENT);
+                } else {
+                    play_glyph(ui.painter(), c + vec2(1.0, 0.0), 5.5, TEXT);
+                }
+                if response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    engine::stop_playback();
                     if current {
-                        ui.painter().rect_filled(Rect::from_center_size(c, Vec2::splat(10.0)), 2, ACCENT);
+                        self.playing = None;
                     } else {
-                        ui.painter().add(egui::Shape::convex_polygon(vec![c + vec2(-4.0, -6.0), c + vec2(7.0, 0.0), c + vec2(-4.0, 6.0)], TEXT, Stroke::NONE));
+                        let done = Arc::new(AtomicBool::new(false));
+                        engine::play(&take.file, done.clone());
+                        self.playing = Some((take.file.clone(), done));
                     }
-                    if response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                        engine::stop_playback();
-                        if current {
-                            self.playing = None;
-                        } else {
-                            let done = Arc::new(AtomicBool::new(false));
-                            engine::play(&take.file, done.clone());
-                            self.playing = Some((take.file.clone(), done));
-                        }
-                    }
-                    ui.add_space(6.0);
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 2.0;
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new(crate::system::clock(take.time)).size(14.0).color(TEXT));
-                            chip(ui, &take.preset);
-                        });
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 0.0;
-                            ui.label(RichText::new(format!("{:.1} s \u{00B7} peak {:.1} dBFS \u{00B7} ", take.seconds, take.peak)).size(12.0).color(MUTED));
-                            let (text, color) = if take.clipped > 0 { (format!("{} clipped samples", take.clipped), HOT) } else { ("no clipping".to_string(), MUTED) };
-                            ui.label(RichText::new(text).size(12.0).color(color));
-                        });
+                }
+                ui.add_space(4.0);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(crate::system::clock(take.time)).size(13.5).color(TEXT));
+                        chip(ui, &take.preset);
                     });
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if link(ui, "Trash", HOT) {
-                            trash = Some(i);
-                        }
-                    });
+                    let (text, color) = if take.clipped > 0 { (format!("{:.1} s, {} clipped samples", take.seconds, take.clipped), HOT) } else { (format!("{:.1} s, peak {:.1} dB", take.seconds, take.peak), MUTED) };
+                    ui.label(RichText::new(text).size(12.0).color(color));
                 });
-                ui.add_space(6.0);
-            }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if link(ui, "Trash", HOT) {
+                        trash = Some(i);
+                    }
+                });
+            });
+            ui.add_space(4.0);
         }
         if let Some(i) = trash {
             let take = self.takes.remove(i);
@@ -564,81 +679,216 @@ impl App {
         }
     }
 
-    fn headphones_section(&mut self, ui: &mut Ui) {
-        section_title(ui, "HEADPHONES", None);
-        ui.add_space(10.0);
+    fn effect_tiles(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            section_label(ui, "EFFECTS");
+            ui.label(RichText::new("in order, click one to adjust").size(12.0).color(DIM));
+        });
+        ui.add_space(8.0);
+        let columns = if ui.available_width() >= SIX_TILES_WIDTH { 6 } else { 3 };
+        let gap = 8.0;
+        let width = (ui.available_width() - gap * (columns - 1) as f32) / columns as f32;
+        for row in EFFECTS.chunks(columns) {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                for &effect in row {
+                    self.effect_tile(ui, effect, width);
+                }
+            });
+            ui.add_space(gap);
+        }
+    }
+
+    fn effect_tile(&mut self, ui: &mut Ui, effect: Effect, width: f32) {
+        let (rect, response) = ui.allocate_exact_size(vec2(width, 80.0), Sense::click());
+        let switch_rect = Rect::from_min_size(rect.left_bottom() + vec2(10.0, -30.0), vec2(34.0, 20.0));
+        let switch = ui.interact(switch_rect, ui.id().with(("effect", effect.name())), Sense::click());
+        let p = &mut self.settings.params;
+        if switch.clicked() {
+            let on = effect.switch(p);
+            *on = !*on;
+        }
+        let on = *effect.switch(p) && self.settings.enabled;
+        let summary = effect.summary(p);
+        let picked = self.effect == effect;
+        let painter = ui.painter();
+        let fill = if picked { PICKED } else if response.hovered() { CARD_HOVER } else { CARD };
+        painter.rect(rect, CornerRadius::same(RADIUS), fill, Stroke::new(1.0f32, if picked { ACCENT } else { LINE }), StrokeKind::Inside);
+        let clip = painter.with_clip_rect(rect.shrink(4.0));
+        clip.text(rect.min + vec2(10.0, 11.0), Align2::LEFT_TOP, effect.name(), FontId::proportional(13.0), if on { TEXT } else { DIM });
+        clip.text(rect.min + vec2(10.0, 30.0), Align2::LEFT_TOP, summary, FontId::monospace(11.5), if on { MUTED } else { FAINT });
+        paint_switch(painter, switch_rect, ui.ctx().animate_bool_with_time(switch.id, on, 0.12), on);
+        switch.on_hover_text(if on { "Turn off" } else { "Turn on" }).on_hover_cursor(egui::CursorIcon::PointingHand);
+        if response.on_hover_text(effect.hint()).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+            self.effect = effect;
+        }
+    }
+
+    fn effect_detail(&mut self, ui: &mut Ui) {
+        let effect = self.effect;
         card(ui, |ui| {
-            let s = &mut self.settings;
-            setting_row(ui, "Hear myself", "Plays the processed mic in your headphones", &mut s.monitor);
-            ui.add_space(6.0);
-            slider(ui, "Volume", "", &mut s.monitor_volume, -30.0..=12.0, 1.0, |v| format!("{v:+.0} dB"), s.monitor, false);
-            ui.add_enabled_ui(s.monitor, |ui| {
-                ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        ui.set_width(96.0);
-                        ui.label(RichText::new("Output").size(14.0).color(TEXT));
-                    });
-                    let shown = if s.monitor_output.is_empty() { "Main speaker".to_string() } else { s.monitor_output.clone() };
-                    egui::ComboBox::from_id_salt("monitor").width(ui.available_width() - 8.0).selected_text(shown).show_ui(ui, |ui| {
-                        ui.selectable_value(&mut s.monitor_output, String::new(), "Main speaker");
-                        for name in self.outputs.clone() {
-                            ui.selectable_value(&mut s.monitor_output, name.clone(), name);
-                        }
-                    });
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(effect.name()).size(15.0).strong().color(TEXT));
+                ui.label(RichText::new(effect.hint()).size(12.5).color(MUTED));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let p = &mut self.settings.params;
+                    if effect == Effect::Eq {
+                        let mut advanced = p.advanced();
+                        segmented(ui, &mut advanced, "Simple", "Advanced");
+                        p.eq_mode = if advanced { "advanced".into() } else { "simple".into() };
+                    } else if link(ui, "Reset", TEXT) {
+                        effect.reset(p);
+                    }
                 });
             });
-            ui.add_space(6.0);
-            ui.label(RichText::new("Only changes what you hear. Discord, OBS and recordings are not affected.").size(12.5).color(MUTED));
-            stage_gap(ui);
-            setting_row(ui, "Share an app", "Mouse back button on a window puts its sound on your mic", &mut s.share_button);
-            stage_gap(ui);
-            setting_row(ui, "Start with Windows", "Runs in the tray, ready when you are", &mut s.autostart);
+            ui.add_space(12.0);
+            let p = &mut self.settings.params;
+            let on = *effect.switch(p);
+            let db = |v: f32| format!("{v:.0} dB");
+            match effect {
+                Effect::Denoise => {
+                    slider(ui, "Strength", &mut p.denoise_strength, 0.0..=95.0, 5.0, |v| format!("{v:.0} %"), on);
+                }
+                Effect::Gate => {
+                    slider(ui, "Threshold", &mut p.gate_threshold, -70.0..=-10.0, 1.0, db, on);
+                    slider(ui, "Close after", &mut p.gate_hold, 0.0..=600.0, 10.0, |v| format!("{v:.0} ms"), on);
+                }
+                Effect::Eq if p.advanced() => eq_graph(ui, p, &mut self.selected_band, on),
+                Effect::Eq => {
+                    slider(ui, "Low cut", &mut p.eq_lowcut, 40.0..=200.0, 5.0, |v| format!("{v:.0} Hz"), on);
+                    for (label, value) in [("Body", &mut p.eq_body), ("Mud", &mut p.eq_mud), ("Presence", &mut p.eq_presence), ("Air", &mut p.eq_air)] {
+                        slider(ui, label, value, -9.0..=9.0, 0.5, |v| format!("{v:+.1} dB"), on);
+                    }
+                }
+                Effect::Compressor => {
+                    slider(ui, "Threshold", &mut p.comp_threshold, -30.0..=0.0, 1.0, db, on);
+                    slider(ui, "Ratio", &mut p.comp_ratio, 1.0..=10.0, 0.5, |v| format!("{v:.1}:1"), on);
+                    slider(ui, "Makeup", &mut p.comp_makeup, 0.0..=18.0, 0.5, |v| format!("{v:+.1} dB"), on);
+                }
+                Effect::DeEsser => {
+                    slider(ui, "Threshold", &mut p.deess_threshold, -30.0..=0.0, 1.0, db, on);
+                    slider(ui, "Frequency", &mut p.deess_freq, 3000.0..=10000.0, 250.0, |v| format!("{v:.0} Hz"), on);
+                }
+                Effect::Limiter => {
+                    slider(ui, "Ceiling", &mut p.limit_ceiling, -12.0..=0.0, 0.5, |v| format!("{v:.1} dB"), on);
+                }
+            }
+        });
+    }
+
+    fn outputs_panel(&mut self, ui: &mut Ui) {
+        section_label(ui, "YOUR VOICE GOES TO");
+        ui.add_space(8.0);
+        card(ui, |ui| {
+            ui.horizontal(|ui| {
+                dot(ui, ACCENT);
+                ui.label(RichText::new("CABLE Output").size(14.0).strong().color(TEXT)).on_hover_text(CABLE_HINT);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(RichText::new("Discord, OBS").size(12.0).color(MUTED));
+                });
+            });
+        });
+        ui.add_space(20.0);
+        self.speakers(ui);
+        ui.add_space(18.0);
+        self.hear_myself(ui);
+        ui.add_space(12.0);
+        self.music_channel(ui);
+    }
+
+    /// Everything on the PC plays on every ticked speaker, the starred one becomes the Windows
+    /// default. A ticked speaker that is unplugged stays on the list, it comes back by itself.
+    fn speakers(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            section_label(ui, "SPEAKERS");
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(RichText::new(format!("{} on", self.settings.outputs.len())).size(12.0).color(MUTED))
+                    .on_hover_text("Everything on your PC plays on every ticked speaker. The star is the Windows default.");
+            });
+        });
+        ui.add_space(6.0);
+        let mut list = self.outputs.clone();
+        list.extend(self.settings.outputs.iter().filter(|o| !self.outputs.contains(o)).cloned());
+        let main = self.settings.main_output().to_string();
+        let mut outputs = self.settings.outputs.clone();
+        for name in &list {
+            let on = outputs.contains(name);
+            let click = speaker_row(ui, name, on, *name == main, self.outputs.contains(name));
+            if click.toggled {
+                if on {
+                    outputs.retain(|o| o != name);
+                } else {
+                    outputs.push(name.clone());
+                }
+            }
+            if click.starred {
+                outputs.retain(|o| o != name);
+                outputs.insert(0, name.clone());
+            }
+        }
+        self.settings.outputs = outputs;
+    }
+
+    fn hear_myself(&mut self, ui: &mut Ui) {
+        card(ui, |ui| {
+            let s = &mut self.settings;
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Hear myself").size(14.0).strong().color(TEXT)).on_hover_text("Plays on every speaker that is on. Only you hear this, Discord, OBS and recordings are not affected.");
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| toggle(ui, &mut s.monitor, false));
+            });
+            if !s.monitor {
+                return;
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Volume").size(12.5).color(MUTED));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.add_sized([52.0, 20.0], egui::Label::new(RichText::new(format!("{:+.0} dB", s.monitor_volume)).font(FontId::monospace(12.0)).color(MUTED)).halign(Align::Max));
+                    plain_slider(ui, &mut s.monitor_volume, -30.0..=12.0, 1.0, true);
+                });
+            });
         });
     }
 
     /// Apps on the list play into the music device, AudioFX plays that on the main speaker.
-    fn music_section(&mut self, ui: &mut Ui) {
-        section_title(ui, "MUSIC", None);
-        ui.add_space(10.0);
+    fn music_channel(&mut self, ui: &mut Ui) {
         card(ui, |ui| {
             let s = &mut self.settings;
-            ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    ui.set_width(96.0);
-                    ui.label(RichText::new("Channel").size(14.0).color(TEXT));
-                });
-                let main = s.main_output().to_string();
-                let shown = if s.music_device.is_empty() { "Off".to_string() } else { s.music_device.clone() };
-                egui::ComboBox::from_id_salt("music").width(ui.available_width() - 8.0).selected_text(shown).show_ui(ui, |ui| {
-                    ui.selectable_value(&mut s.music_device, String::new(), "Off");
-                    for name in self.outputs.iter().filter(|n| **n != main) {
-                        ui.selectable_value(&mut s.music_device, name.clone(), name);
-                    }
-                });
-            });
-            ui.add_space(6.0);
-            ui.label(RichText::new("Pick an output nothing else uses. The apps below play into it, you still hear them on your main speaker.").size(12.5).color(MUTED));
+            let obs = if s.music_device.is_empty() { String::new() } else { format!(" In OBS, record \"{}\" as Music.", short_name(&s.music_device)) };
+            ui.label(RichText::new("Music channel").size(14.0).strong().color(TEXT))
+                .on_hover_text(format!("These apps get their own track for OBS, you still hear them on your speakers.{obs}"));
+            ui.add_space(8.0);
+            let main = s.main_output().to_string();
+            let shown = if s.music_device.is_empty() { "Off".to_string() } else { short_name(&s.music_device) };
+            egui::ComboBox::from_id_salt("music").width(ui.available_width()).selected_text(shown).show_ui(ui, |ui| {
+                ui.selectable_value(&mut s.music_device, String::new(), "Off");
+                for name in self.outputs.iter().filter(|n| **n != main) {
+                    ui.selectable_value(&mut s.music_device, name.clone(), short_name(name));
+                }
+            })
+            .response
+            .on_hover_text("Pick an output nothing else uses");
             if s.music_device.is_empty() {
                 return;
             }
-            stage_gap(ui);
+            ui.add_space(10.0);
             let mut remove = None;
-            for app in &s.music_apps {
-                ui.horizontal(|ui| {
-                    dot(ui, ACCENT);
-                    ui.label(RichText::new(app).size(14.0).color(TEXT));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if link(ui, "Remove", HOT) {
+            if !s.music_apps.is_empty() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                    for app in &s.music_apps {
+                        if app_chip(ui, app) {
                             remove = Some(app.clone());
                         }
-                    });
+                    }
                 });
+                ui.add_space(6.0);
             }
             if let Some(app) = remove {
                 s.music_apps.retain(|a| *a != app);
             }
             let mut add = None;
-            egui::ComboBox::from_id_salt("music_add").width(ui.available_width() - 8.0).selected_text(RichText::new("Add an app...").color(MUTED)).show_ui(ui, |ui| {
+            egui::ComboBox::from_id_salt("music_add").width(ui.available_width()).selected_text(RichText::new("+ App").color(MUTED)).show_ui(ui, |ui| {
                 for app in self.window_apps.iter().filter(|a| !s.music_apps.iter().any(|m| m.eq_ignore_ascii_case(a))) {
                     if ui.selectable_label(false, app).clicked() {
                         add = Some(app.clone());
@@ -648,8 +898,6 @@ impl App {
             if let Some(app) = add {
                 s.music_apps.push(app);
             }
-            ui.add_space(6.0);
-            ui.label(RichText::new(format!("In OBS, record \"{}\" as Music.", short_name(&s.music_device))).size(12.5).color(MUTED));
         });
     }
 }
@@ -699,7 +947,8 @@ fn stop_sharing() {}
 #[cfg(not(windows))]
 fn set_share_button(_on: bool) {}
 
-/// "Arctis Nova Pro Wireless" for "Headphones (Arctis Nova Pro Wireless)".
+/// "Arctis Nova Pro Wireless" for "Headphones (Arctis Nova Pro Wireless)", but "PL3480WQ" for
+/// "PL3480WQ (NVIDIA High Definition Audio)": the generic driver name would be the same for every monitor.
 fn short_name(name: &str) -> String {
     if name.is_empty() {
         return "System default".into();
@@ -708,46 +957,12 @@ fn short_name(name: &str) -> String {
         return driver.to_string();
     }
     match (name.find('('), name.rfind(')')) {
-        (Some(open), Some(close)) if close > open + 1 => name[open + 1..close].to_string(),
+        (Some(open), Some(close)) if close > open + 1 => {
+            let inside = &name[open + 1..close];
+            if inside.contains("High Definition Audio") { name[..open].trim().to_string() } else { inside.to_string() }
+        }
         _ => name.to_string(),
     }
-}
-
-/// Returns (clicked, remove clicked).
-fn mic_button(ui: &mut Ui, name: &str, preset: &str, active: bool, connected: bool) -> (bool, bool) {
-    let title = FontId::proportional(14.0);
-    let width = ui.fonts(|f| f.layout_no_wrap(name.to_string(), title.clone(), TEXT).size().x).max(90.0) + 52.0;
-    let (rect, response) = ui.allocate_exact_size(vec2(width, 48.0), Sense::click());
-    let painter = ui.painter();
-    let fill = if active { Color32::from_rgb(40, 34, 22) } else if response.hovered() { CARD_HOVER } else { CARD };
-    painter.rect(rect, CornerRadius::same(RADIUS), fill, Stroke::new(if active { 1.5f32 } else { 1.0 }, if active { ACCENT } else { LINE }), StrokeKind::Inside);
-    let fade = if connected { 1.0 } else { 0.45 };
-    painter.circle_filled(rect.left_center() + vec2(16.0, 0.0), 4.0, if active { ACCENT } else { FAINT });
-    painter.text(rect.min + vec2(28.0, 8.0), Align2::LEFT_TOP, name, title, TEXT.gamma_multiply(fade));
-    let under = if connected { preset.to_string() } else { format!("{preset} \u{00B7} not connected") };
-    painter.text(rect.min + vec2(28.0, 27.0), Align2::LEFT_TOP, under, FontId::proportional(12.0), if active { ACCENT } else { MUTED });
-    let mut removed = false;
-    if !active && response.hovered() {
-        let x = Rect::from_center_size(rect.right_top() + vec2(-12.0, 12.0), Vec2::splat(16.0));
-        let over = ui.rect_contains_pointer(x);
-        let (c, ink) = (x.center(), Stroke::new(1.5f32, if over { HOT } else { MUTED }));
-        painter.line_segment([c + vec2(-3.5, -3.5), c + vec2(3.5, 3.5)], ink);
-        painter.line_segment([c + vec2(-3.5, 3.5), c + vec2(3.5, -3.5)], ink);
-        removed = over && response.clicked();
-    }
-    (response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && !removed, removed)
-}
-
-/// The red "Sharing Spotify" pill in the header. True when Stop was clicked.
-fn share_pill(ui: &mut Ui, app: &str) -> bool {
-    let text = format!("Sharing {app}   Stop");
-    let width = ui.fonts(|f| f.layout_no_wrap(text.clone(), FontId::proportional(13.0), TEXT).size().x) + 34.0;
-    let (rect, response) = ui.allocate_exact_size(vec2(width, 30.0), Sense::click());
-    let fill = if response.hovered() { Color32::from_rgb(120, 36, 32) } else { Color32::from_rgb(92, 30, 28) };
-    ui.painter().rect(rect, CornerRadius::same(15), fill, Stroke::new(1.0f32, HOT), StrokeKind::Inside);
-    ui.painter().circle_filled(rect.left_center() + vec2(14.0, 0.0), 4.0, HOT);
-    ui.painter().text(rect.left_center() + vec2(24.0, 0.0), Align2::LEFT_CENTER, text, FontId::proportional(13.0), TEXT);
-    response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
 }
 
 fn style(ctx: &egui::Context) {
@@ -757,21 +972,23 @@ fn style(ctx: &egui::Context) {
     style.visuals = egui::Visuals::dark();
     style.visuals.panel_fill = BG;
     style.visuals.window_fill = CARD;
-    style.visuals.extreme_bg_color = Color32::from_rgb(11, 12, 14);
+    style.visuals.window_stroke = Stroke::new(1.0f32, LINE);
+    style.visuals.extreme_bg_color = BG;
     style.visuals.override_text_color = Some(TEXT);
-    style.visuals.selection.bg_fill = Color32::from_rgb(94, 74, 34);
-    style.visuals.selection.stroke = Stroke::new(1.0, ACCENT);
+    style.visuals.selection.bg_fill = ACCENT_BG;
+    style.visuals.selection.stroke = Stroke::new(1.0f32, ACCENT);
     for w in [&mut style.visuals.widgets.inactive, &mut style.visuals.widgets.hovered, &mut style.visuals.widgets.active, &mut style.visuals.widgets.open, &mut style.visuals.widgets.noninteractive] {
-        w.corner_radius = CornerRadius::same(7);
+        w.corner_radius = CornerRadius::same(9);
     }
-    style.visuals.widgets.inactive.bg_fill = CARD_HOVER;
-    style.visuals.widgets.inactive.weak_bg_fill = CARD_HOVER;
-    style.visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, LINE);
-    style.visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, MUTED);
-    style.visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, LINE);
+    style.visuals.widgets.inactive.bg_fill = BG;
+    style.visuals.widgets.inactive.weak_bg_fill = BG;
+    style.visuals.widgets.inactive.bg_stroke = Stroke::new(1.0f32, FAINT);
+    style.visuals.widgets.hovered.weak_bg_fill = CARD_HOVER;
+    style.visuals.widgets.hovered.bg_stroke = Stroke::new(1.0f32, MUTED);
+    style.visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0f32, LINE);
     style.spacing.item_spacing = vec2(8.0, 6.0);
     style.spacing.button_padding = vec2(12.0, 6.0);
-    style.spacing.interact_size.y = 28.0;
+    style.spacing.interact_size.y = 30.0;
     style.spacing.scroll.bar_width = 8.0;
     for (_, font) in style.text_styles.iter_mut() {
         font.size = (font.size * 1.08).round();
@@ -779,9 +996,187 @@ fn style(ctx: &egui::Context) {
     ctx.set_style(style);
 }
 
-fn divider(ui: &mut Ui) {
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
-    ui.painter().rect_filled(rect, 0, LINE);
+fn pill(ui: &mut Ui, text: &str, color: Color32) -> Response {
+    let font = FontId::proportional(13.0);
+    let shown = if text.chars().count() > 48 { format!("{}...", text.chars().take(45).collect::<String>()) } else { text.to_string() };
+    let width = ui.fonts(|f| f.layout_no_wrap(shown.clone(), font.clone(), color).size().x) + 34.0;
+    let (rect, response) = ui.allocate_exact_size(vec2(width, 30.0), Sense::hover());
+    ui.painter().rect_filled(rect, 15, color.gamma_multiply(0.12));
+    ui.painter().circle_filled(rect.left_center() + vec2(14.0, 0.0), 4.0, color);
+    ui.painter().text(rect.left_center() + vec2(24.0, 0.0), Align2::LEFT_CENTER, shown, font, color);
+    response
+}
+
+/// The amber "Sharing Spotify" pill in the header.
+fn share_pill(ui: &mut Ui, app: &str) -> Response {
+    let text = format!("Sharing {app}");
+    let width = ui.fonts(|f| f.layout_no_wrap(text.clone(), FontId::proportional(13.0), STAR).size().x) + 50.0;
+    let (rect, response) = ui.allocate_exact_size(vec2(width, 30.0), Sense::click());
+    let fill = if response.hovered() { Color32::from_rgb(46, 40, 22) } else { Color32::from_rgb(30, 27, 18) };
+    ui.painter().rect(rect, CornerRadius::same(15), fill, Stroke::new(1.0f32, Color32::from_rgb(58, 51, 32)), StrokeKind::Inside);
+    ui.painter().text(rect.left_center() + vec2(12.0, 0.0), Align2::LEFT_CENTER, text, FontId::proportional(13.0), STAR);
+    cross(ui.painter(), rect.right_center() - vec2(16.0, 0.0), 3.5, STAR);
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn menu_icon_button(ui: &mut Ui) -> Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(36.0), Sense::click());
+    if response.hovered() {
+        ui.painter().rect_filled(rect, 10, CARD_HOVER);
+    }
+    for dy in [-5.0, 0.0, 5.0] {
+        let y = rect.center().y + dy;
+        ui.painter().line_segment([pos2(rect.center().x - 7.0, y), pos2(rect.center().x + 7.0, y)], Stroke::new(1.8f32, MUTED));
+    }
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn menu_toggle(ui: &mut Ui, text: &str, on: &mut bool) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(text).size(13.5).color(TEXT));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| toggle(ui, on, false));
+    });
+}
+
+fn mic_glyph(painter: &egui::Painter, c: egui::Pos2, color: Color32) {
+    let stroke = Stroke::new(1.8f32, color);
+    painter.rect_stroke(Rect::from_center_size(c - vec2(0.0, 2.5), vec2(6.0, 10.0)), 3, stroke, StrokeKind::Middle);
+    let arc: Vec<egui::Pos2> = (0..=12).map(|i| {
+        let a = std::f32::consts::PI * i as f32 / 12.0;
+        c + vec2(-6.0 * a.cos(), 6.0 * a.sin() - 3.0)
+    }).collect();
+    painter.add(egui::Shape::line(arc, stroke));
+    painter.line_segment([c + vec2(0.0, 3.0), c + vec2(0.0, 6.5)], stroke);
+}
+
+fn play_glyph(painter: &egui::Painter, c: egui::Pos2, size: f32, color: Color32) {
+    painter.add(egui::Shape::convex_polygon(vec![c + vec2(-size * 0.7, -size), c + vec2(size, 0.0), c + vec2(-size * 0.7, size)], color, Stroke::NONE));
+}
+
+fn cross(painter: &egui::Painter, c: egui::Pos2, half: f32, color: Color32) {
+    let ink = Stroke::new(1.5f32, color);
+    painter.line_segment([c + vec2(-half, -half), c + vec2(half, half)], ink);
+    painter.line_segment([c + vec2(-half, half), c + vec2(half, -half)], ink);
+}
+
+fn level_x(rect: Rect, level_db: f32) -> f32 {
+    rect.left() + ((level_db - METER_FLOOR) / -METER_FLOOR).clamp(0.0, 1.0) * rect.width()
+}
+
+fn level_bar(painter: &egui::Painter, rect: Rect, level_db: f32) {
+    painter.rect_filled(rect, 3, LINE);
+    let fill = rect.with_max_x(level_x(rect, level_db));
+    if fill.width() > 1.0 {
+        painter.rect_filled(fill, 3, if level_db > TOO_LOUD { HOT } else { ACCENT });
+    }
+}
+
+/// The edited mic's level over the band speech peaks should land in.
+fn level_meter(ui: &mut Ui, level_db: f32, live: bool) {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, 6, LINE);
+    painter.rect_filled(Rect::from_x_y_ranges(level_x(rect, TARGET_LOW)..=level_x(rect, TARGET_HIGH), rect.y_range()), 0, ACCENT_BG);
+    let fill = Rect::from_min_max(pos2(rect.left(), rect.top() + 5.0), pos2(level_x(rect, if live { level_db } else { METER_FLOOR }), rect.bottom() - 5.0));
+    if fill.width() > 1.0 {
+        painter.rect_filled(fill, 3, if level_db > TOO_LOUD { HOT } else { ACCENT });
+    }
+}
+
+fn dashed_rect(painter: &egui::Painter, rect: Rect, color: Color32) {
+    let r = rect.shrink(0.5);
+    let corners = [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom(), r.left_top()];
+    painter.extend(egui::Shape::dashed_line(&corners, Stroke::new(1.0f32, color), 5.0, 4.0));
+}
+
+fn chip_button(ui: &mut Ui, text: &str, active: bool) -> Response {
+    let font = FontId::proportional(13.0);
+    let width = ui.fonts(|f| f.layout_no_wrap(text.to_string(), font.clone(), TEXT).size().x) + 28.0;
+    let (rect, response) = ui.allocate_exact_size(vec2(width, 32.0), Sense::click());
+    let (fill, stroke, ink) = if active {
+        (ACCENT, ACCENT, BG)
+    } else if response.hovered() {
+        (CARD_HOVER, MUTED, TEXT)
+    } else {
+        (Color32::TRANSPARENT, FAINT, TEXT)
+    };
+    ui.painter().rect(rect, CornerRadius::same(16), fill, Stroke::new(1.0f32, stroke), StrokeKind::Inside);
+    ui.painter().text(rect.center(), Align2::CENTER_CENTER, text, font, ink);
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn round_add_button(ui: &mut Ui) -> Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::click());
+    let ink = if response.hovered() { TEXT } else { MUTED };
+    ui.painter().circle_stroke(rect.center(), 15.5, Stroke::new(1.0f32, if response.hovered() { MUTED } else { FAINT }));
+    ui.painter().line_segment([rect.center() - vec2(5.0, 0.0), rect.center() + vec2(5.0, 0.0)], Stroke::new(1.5f32, ink));
+    ui.painter().line_segment([rect.center() - vec2(0.0, 5.0), rect.center() + vec2(0.0, 5.0)], Stroke::new(1.5f32, ink));
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn live_pill(ui: &mut Ui, live: bool) -> Response {
+    let text = if live { "Live" } else { "Off" };
+    let (rect, response) = ui.allocate_exact_size(vec2(48.0, 26.0), Sense::click());
+    let (fill, ink) = if live { (ACCENT_BG, ACCENT) } else if response.hovered() { (CARD_HOVER, TEXT) } else { (Color32::TRANSPARENT, MUTED) };
+    ui.painter().rect(rect, CornerRadius::same(13), fill, Stroke::new(1.0f32, FAINT), StrokeKind::Inside);
+    ui.painter().text(rect.center(), Align2::CENTER_CENTER, text, FontId::proportional(12.0), ink);
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// A whole row toggles the speaker, the star on the right makes it the default.
+fn speaker_row(ui: &mut Ui, name: &str, on: bool, main: bool, connected: bool) -> SpeakerClick {
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::click());
+    let star_rect = Rect::from_center_size(rect.right_center() - vec2(16.0, 0.0), Vec2::splat(28.0));
+    let star = ui.interact(star_rect, ui.id().with(("star", name)), Sense::click());
+    let painter = ui.painter();
+    if response.hovered() || star.hovered() {
+        painter.rect_filled(rect, 10, CARD_HOVER);
+    }
+    let check = Rect::from_center_size(rect.left_center() + vec2(20.0, 0.0), Vec2::splat(18.0));
+    if on {
+        painter.rect_filled(check, 5, ACCENT);
+        let c = check.center();
+        painter.add(egui::Shape::line(vec![c + vec2(-4.0, 0.0), c + vec2(-1.0, 3.0), c + vec2(4.5, -3.5)], Stroke::new(2.0f32, BG)));
+    } else {
+        painter.rect_stroke(check, 5, Stroke::new(1.5f32, FAINT), StrokeKind::Inside);
+    }
+    let label = if connected { short_name(name) } else { format!("{}  (not connected)", short_name(name)) };
+    let clip = painter.with_clip_rect(rect.with_max_x(star_rect.left()));
+    clip.text(rect.left_center() + vec2(40.0, 0.0), Align2::LEFT_CENTER, label, FontId::proportional(13.5), if on && connected { TEXT } else { MUTED });
+    star_glyph(painter, star_rect.center(), if main { Some(STAR) } else { None });
+    let starred = star.on_hover_text(if main { "Windows default" } else { "Make this the Windows default" }).on_hover_cursor(egui::CursorIcon::PointingHand).clicked();
+    let toggled = response.on_hover_text(name).on_hover_cursor(egui::CursorIcon::PointingHand).clicked();
+    SpeakerClick { toggled, starred }
+}
+
+fn star_glyph(painter: &egui::Painter, c: egui::Pos2, filled: Option<Color32>) {
+    let points: Vec<egui::Pos2> = (0..10).map(|i| {
+        let a = -std::f32::consts::FRAC_PI_2 + std::f32::consts::PI * i as f32 / 5.0;
+        let r = if i % 2 == 0 { 7.5 } else { 3.3 };
+        c + vec2(r * a.cos(), r * a.sin())
+    }).collect();
+    match filled {
+        Some(color) => {
+            // the star isn't convex, so it is drawn as triangles around its middle
+            for i in 0..10 {
+                painter.add(egui::Shape::convex_polygon(vec![c, points[i], points[(i + 1) % 10]], color, Stroke::NONE));
+            }
+        }
+        None => {
+            painter.add(egui::Shape::closed_line(points, Stroke::new(1.4f32, FAINT)));
+        }
+    }
+}
+
+/// True when its remove cross was clicked.
+fn app_chip(ui: &mut Ui, app: &str) -> bool {
+    let font = FontId::proportional(12.5);
+    let width = ui.fonts(|f| f.layout_no_wrap(app.to_string(), font.clone(), TEXT).size().x) + 38.0;
+    let (rect, response) = ui.allocate_exact_size(vec2(width, 28.0), Sense::click());
+    ui.painter().rect_filled(rect, 14, LINE);
+    ui.painter().text(rect.left_center() + vec2(11.0, 0.0), Align2::LEFT_CENTER, app, font, TEXT);
+    cross(ui.painter(), rect.right_center() - vec2(13.0, 0.0), 3.0, if response.hovered() { HOT } else { MUTED });
+    response.on_hover_text("Remove").on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
 }
 
 fn dot(ui: &mut Ui, color: Color32) {
@@ -792,9 +1187,9 @@ fn dot(ui: &mut Ui, color: Color32) {
 fn card<R>(ui: &mut Ui, content: impl FnOnce(&mut Ui) -> R) -> R {
     egui::Frame::new()
         .fill(CARD)
-        .stroke(Stroke::new(1.0, LINE))
+        .stroke(Stroke::new(1.0f32, LINE))
         .corner_radius(CornerRadius::same(RADIUS))
-        .inner_margin(18)
+        .inner_margin(Margin::symmetric(16, 14))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             content(ui)
@@ -810,36 +1205,33 @@ fn link(ui: &mut Ui, text: &str, hover: Color32) -> bool {
     response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
 }
 
-fn section_title(ui: &mut Ui, text: &str, action: Option<&str>) -> bool {
-    let mut clicked = false;
-    ui.horizontal(|ui| {
-        ui.label(RichText::new(text).size(11.5).strong().color(MUTED).extra_letter_spacing(1.4));
-        if let Some(action) = action {
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| clicked = link(ui, action, TEXT));
-        }
-    });
-    clicked
+fn section_label(ui: &mut Ui, text: &str) {
+    ui.label(RichText::new(text).size(11.5).strong().color(MUTED).extra_letter_spacing(1.4));
 }
 
 fn chip(ui: &mut Ui, text: &str) {
-    egui::Frame::new().stroke(Stroke::new(1.0, LINE)).corner_radius(CornerRadius::same(9)).inner_margin(egui::Margin::symmetric(7, 1)).show(ui, |ui| {
+    egui::Frame::new().stroke(Stroke::new(1.0f32, LINE)).corner_radius(CornerRadius::same(9)).inner_margin(Margin::symmetric(7, 1)).show(ui, |ui| {
         ui.label(RichText::new(text).size(11.0).color(MUTED));
     });
 }
 
-fn toggle(ui: &mut Ui, on: &mut bool, large: bool) -> bool {
-    let size = if large { vec2(46.0, 24.0) } else { vec2(38.0, 20.0) };
+fn paint_switch(painter: &egui::Painter, rect: Rect, t: f32, on: bool) {
+    let track = Color32::from_rgb(egui::lerp(51.0..=94.0, t) as u8, egui::lerp(53.0..=230.0, t) as u8, egui::lerp(59.0..=168.0, t) as u8);
+    painter.rect_filled(rect, CornerRadius::same((rect.height() / 2.0) as u8), track);
+    let r = rect.height() / 2.0 - 3.0;
+    let x = egui::lerp((rect.left() + r + 3.0)..=(rect.right() - r - 3.0), t);
+    painter.circle_filled(pos2(x, rect.center().y), r, if on { BG } else { MUTED });
+}
+
+fn toggle(ui: &mut Ui, on: &mut bool, large: bool) -> Response {
+    let size = if large { vec2(50.0, 28.0) } else { vec2(40.0, 24.0) };
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     if response.clicked() {
         *on = !*on;
     }
     let t = ui.ctx().animate_bool_with_time(response.id, *on, 0.12);
-    let track = Color32::from_rgb((52.0 + 180.0 * t) as u8, (58.0 + 124.0 * t) as u8, (66.0 + 20.0 * t) as u8);
-    ui.painter().rect_filled(rect, CornerRadius::same((size.y / 2.0) as u8), track);
-    let r = size.y / 2.0 - 3.0;
-    let x = egui::lerp((rect.left() + r + 3.0)..=(rect.right() - r - 3.0), t);
-    ui.painter().circle_filled(pos2(x, rect.center().y), r, if *on { BG } else { MUTED });
-    response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+    paint_switch(ui.painter(), rect, t, *on);
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 fn segmented(ui: &mut Ui, second: &mut bool, a: &str, b: &str) {
@@ -847,14 +1239,14 @@ fn segmented(ui: &mut Ui, second: &mut bool, a: &str, b: &str) {
     for (label, value) in [(b, true), (a, false)] {
         let active = *second == value;
         let text = RichText::new(label).size(12.5).color(if active { BG } else { MUTED });
-        let button = egui::Button::new(text).fill(if active { ACCENT } else { CARD_HOVER }).stroke(Stroke::new(1.0, if active { ACCENT } else { LINE }));
+        let button = egui::Button::new(text).fill(if active { ACCENT } else { Color32::TRANSPARENT }).stroke(Stroke::new(1.0f32, if active { ACCENT } else { FAINT }));
         if ui.add(button).clicked() {
             *second = value;
         }
     }
 }
 
-fn plain_slider(ui: &mut Ui, value: &mut f32, range: std::ops::RangeInclusive<f32>, step: f32, enabled: bool) -> bool {
+fn plain_slider(ui: &mut Ui, value: &mut f32, range: RangeInclusive<f32>, step: f32, enabled: bool) -> bool {
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), if enabled { Sense::click_and_drag() } else { Sense::hover() });
     let (lo, hi) = (*range.start(), *range.end());
     let mut changed = false;
@@ -878,120 +1270,29 @@ fn plain_slider(ui: &mut Ui, value: &mut f32, range: std::ops::RangeInclusive<f3
     let (x0, x1) = (rect.left() + 8.0, rect.right() - 8.0);
     let x = egui::lerp(x0..=x1, t);
     let fade = if enabled { 1.0 } else { 0.4 };
-    ui.painter().line_segment([pos2(x0, y), pos2(x1, y)], Stroke::new(4.0, FAINT.gamma_multiply(fade)));
-    ui.painter().line_segment([pos2(x0, y), pos2(x, y)], Stroke::new(4.0, ACCENT.gamma_multiply(fade)));
+    ui.painter().line_segment([pos2(x0, y), pos2(x1, y)], Stroke::new(4.0f32, FAINT.gamma_multiply(fade)));
+    ui.painter().line_segment([pos2(x0, y), pos2(x, y)], Stroke::new(4.0f32, ACCENT.gamma_multiply(fade)));
     let grab = if response.dragged() || response.hovered() && enabled { 8.5 } else { 7.0 };
-    ui.painter().circle(pos2(x, y), grab, TEXT.gamma_multiply(fade), Stroke::new(2.0, CARD));
+    ui.painter().circle(pos2(x, y), grab, TEXT.gamma_multiply(fade), Stroke::new(2.5f32, BG));
     if enabled {
         response.on_hover_cursor(egui::CursorIcon::PointingHand);
     }
     changed
 }
 
-#[allow(clippy::too_many_arguments)]
-fn slider(ui: &mut Ui, label: &str, hint: &str, value: &mut f32, range: std::ops::RangeInclusive<f32>, step: f32, show: impl Fn(f32) -> String, enabled: bool, big: bool) -> bool {
+fn slider(ui: &mut Ui, label: &str, value: &mut f32, range: RangeInclusive<f32>, step: f32, show: impl Fn(f32) -> String, enabled: bool) -> bool {
     let mut changed = false;
     let fade = if enabled { 1.0 } else { 0.4 };
     ui.horizontal(|ui| {
-        ui.set_height(if big { 46.0 } else { 30.0 });
-        let label_width = if big { 150.0 } else { 96.0 };
-        ui.vertical(|ui| {
-            ui.set_width(label_width);
-            ui.spacing_mut().item_spacing.y = 1.0;
-            ui.label(RichText::new(label).size(if big { 15.0 } else { 14.0 }).color(TEXT.gamma_multiply(fade)));
-            if !hint.is_empty() {
-                ui.label(RichText::new(hint).size(12.0).color(MUTED.gamma_multiply(fade)));
-            }
-        });
-        let value_width = if big { 86.0 } else { 70.0 };
+        ui.set_height(32.0);
+        ui.add_sized([96.0, 20.0], egui::Label::new(RichText::new(label).size(13.5).color(TEXT.gamma_multiply(fade))).halign(Align::Min));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let text = RichText::new(show(*value)).font(FontId::monospace(if big { 15.0 } else { 12.5 })).color(if big { TEXT } else { MUTED }.gamma_multiply(fade));
-            ui.add_sized([value_width, 20.0], egui::Label::new(text).halign(Align::Max));
+            let text = RichText::new(show(*value)).font(FontId::monospace(12.5)).color(MUTED.gamma_multiply(fade));
+            ui.add_sized([70.0, 20.0], egui::Label::new(text).halign(Align::Max));
             changed = plain_slider(ui, value, range, step, enabled);
         });
     });
     changed
-}
-
-fn stage_gap(ui: &mut Ui) {
-    ui.add_space(6.0);
-    divider(ui);
-    ui.add_space(10.0);
-}
-
-/// Header of one dynamics stage. Returns true when its Default link was clicked.
-fn stage(ui: &mut Ui, title: &str, hint: &str, on: &mut bool, changed: bool) -> bool {
-    let mut reset = false;
-    ui.horizontal(|ui| {
-        ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing.y = 1.0;
-            ui.label(RichText::new(title).size(15.0).strong().color(TEXT));
-            ui.label(RichText::new(hint).size(12.5).color(MUTED));
-        });
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            toggle(ui, on, false);
-            ui.add_space(10.0);
-            if changed {
-                reset = link(ui, "Default", TEXT);
-            } else {
-                ui.label(RichText::new("Default").size(12.5).color(FAINT));
-            }
-        });
-    });
-    reset
-}
-
-fn setting_row(ui: &mut Ui, title: &str, hint: &str, on: &mut bool) {
-    ui.horizontal(|ui| {
-        ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing.y = 1.0;
-            ui.label(RichText::new(title).size(15.0).strong().color(TEXT));
-            ui.label(RichText::new(hint).size(12.5).color(MUTED));
-        });
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| toggle(ui, on, false));
-    });
-}
-
-fn meter(ui: &mut Ui, label: &str, level_db: f32, live: bool) {
-    ui.horizontal(|ui| {
-        ui.add_sized([30.0, 14.0], egui::Label::new(RichText::new(label).size(11.0).strong().color(MUTED)).halign(Align::Min));
-        let text = if live && level_db > -90.0 { format!("{level_db:.0} dB") } else { "--".into() };
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.add_sized([46.0, 14.0], egui::Label::new(RichText::new(text).size(11.5).color(MUTED)).halign(Align::Max));
-            let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 8.0), Sense::hover());
-            let segments = 40;
-            let lit = if live { (((level_db + 60.0) / 60.0).clamp(0.0, 1.0) * segments as f32).round() as usize } else { 0 };
-            let width = (rect.width() - (segments - 1) as f32 * 2.0) / segments as f32;
-            for i in 0..segments {
-                let x = rect.left() + i as f32 * (width + 2.0);
-                let color = if i >= lit { FAINT } else if i >= segments - 3 { HOT } else { ACCENT };
-                ui.painter().rect_filled(Rect::from_min_size(pos2(x, rect.top()), vec2(width, rect.height())), 1, color);
-            }
-        });
-    });
-}
-
-fn history_plot(ui: &mut Ui, history: &VecDeque<f32>) {
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 96.0), Sense::hover());
-    let plot = Rect::from_min_max(rect.min, pos2(rect.right() - 26.0, rect.bottom()));
-    let y = |level: f32| plot.bottom() - ((level + 60.0) / 60.0).clamp(0.0, 1.0) * plot.height();
-    let painter = ui.painter();
-    // where speech peaks should land
-    painter.rect_filled(Rect::from_min_max(pos2(plot.left(), y(-6.0)), pos2(plot.right(), y(-18.0))), 2, Color32::from_rgb(27, 30, 35));
-    painter.line_segment([plot.left_bottom(), plot.right_bottom()], Stroke::new(1.0, LINE));
-    let slots = 140.0;
-    let step = plot.width() / slots;
-    for (i, level) in history.iter().enumerate() {
-        let top = y(*level);
-        if top >= plot.bottom() - 1.0 {
-            continue;
-        }
-        let x = plot.left() + (slots - history.len() as f32 + i as f32) * step;
-        painter.rect_filled(Rect::from_min_max(pos2(x, top), pos2(x + (step - 1.0).max(1.0), plot.bottom())), 0, if *level > -3.0 { HOT } else { ACCENT });
-    }
-    for mark in [-6.0, -18.0] {
-        painter.text(pos2(rect.right(), y(mark)), Align2::RIGHT_CENTER, format!("{mark:.0}"), FontId::proportional(11.0), MUTED);
-    }
 }
 
 fn curve_db(bands: &[(Kind, f32, f32, f32)], freq: f32) -> f32 {
@@ -1014,30 +1315,6 @@ fn draw_curve(painter: &egui::Painter, rect: Rect, bands: &[(Kind, f32, f32, f32
     painter.add(egui::Shape::line(points, Stroke::new(width, color)));
 }
 
-/// Returns (clicked, remove clicked).
-fn preset_card(ui: &mut Ui, name: &str, kind: &str, preset: &Params, current: bool, removable: bool) -> (bool, bool) {
-    let (rect, response) = ui.allocate_exact_size(vec2(134.0, 104.0), Sense::click());
-    let painter = ui.painter();
-    let fill = if current { Color32::from_rgb(40, 34, 22) } else if response.hovered() { CARD_HOVER } else { CARD };
-    painter.rect(rect, CornerRadius::same(RADIUS), fill, Stroke::new(if current { 1.5 } else { 1.0 }, if current { ACCENT } else { LINE }), StrokeKind::Inside);
-    let clip = painter.with_clip_rect(rect.shrink2(vec2(26.0, 0.0)).translate(vec2(-14.0, 0.0)));
-    clip.text(rect.min + vec2(12.0, 10.0), Align2::LEFT_TOP, name, FontId::proportional(14.5), TEXT);
-    painter.text(rect.min + vec2(12.0, 30.0), Align2::LEFT_TOP, if current { "Active" } else { kind }, FontId::proportional(12.0), if current { ACCENT } else { MUTED });
-    let graph = Rect::from_min_max(pos2(rect.left() + 12.0, rect.bottom() - 46.0), pos2(rect.right() - 12.0, rect.bottom() - 10.0));
-    painter.line_segment([graph.left_center(), graph.right_center()], Stroke::new(1.0, LINE));
-    draw_curve(painter, graph, &preset.bands(), if current { ACCENT } else { MUTED }, 1.5, current);
-    let mut removed = false;
-    if removable && response.hovered() {
-        let x = Rect::from_center_size(rect.right_top() + vec2(-14.0, 14.0), Vec2::splat(18.0));
-        let over = ui.rect_contains_pointer(x);
-        let (c, ink) = (x.center(), Stroke::new(1.5, if over { HOT } else { MUTED }));
-        painter.line_segment([c + vec2(-4.0, -4.0), c + vec2(4.0, 4.0)], ink);
-        painter.line_segment([c + vec2(-4.0, 4.0), c + vec2(4.0, -4.0)], ink);
-        removed = over && response.clicked();
-    }
-    (response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && !removed, removed)
-}
-
 fn eq_graph(ui: &mut Ui, p: &mut Params, selected: &mut Option<usize>, on: bool) {
     let (outer, _) = ui.allocate_exact_size(vec2(ui.available_width(), 250.0), Sense::hover());
     let rect = Rect::from_min_max(outer.min, pos2(outer.right() - 30.0, outer.bottom() - 20.0));
@@ -1049,15 +1326,15 @@ fn eq_graph(ui: &mut Ui, p: &mut Params, selected: &mut Option<usize>, on: bool)
 
     for (freq, label) in [(50.0, "50"), (100.0, "100"), (200.0, "200"), (500.0, "500"), (1000.0, "1k"), (2000.0, "2k"), (5000.0, "5k"), (10000.0, "10k")] {
         let x = f_to_x(freq);
-        painter.line_segment([pos2(x, rect.top()), pos2(x, rect.bottom())], Stroke::new(1.0, Color32::from_rgb(30, 34, 39)));
+        painter.line_segment([pos2(x, rect.top()), pos2(x, rect.bottom())], Stroke::new(1.0f32, LINE));
         painter.text(pos2(x, outer.bottom()), Align2::CENTER_BOTTOM, label, FontId::proportional(11.0), MUTED);
     }
     for gain in [-12.0, -6.0, 6.0, 12.0f32] {
         let y = g_to_y(gain);
-        painter.line_segment([pos2(rect.left(), y), pos2(rect.right(), y)], Stroke::new(1.0, Color32::from_rgb(30, 34, 39)));
+        painter.line_segment([pos2(rect.left(), y), pos2(rect.right(), y)], Stroke::new(1.0f32, LINE));
         painter.text(pos2(outer.right(), y), Align2::RIGHT_CENTER, format!("{gain:+.0}"), FontId::proportional(11.0), MUTED);
     }
-    painter.line_segment([rect.left_center(), rect.right_center()], Stroke::new(1.0, FAINT));
+    painter.line_segment([rect.left_center(), rect.right_center()], Stroke::new(1.0f32, FAINT));
     draw_curve(&painter.with_clip_rect(rect), rect, &p.bands(), if on { ACCENT } else { MUTED }, 2.0, on);
 
     let bands = p.bands();
@@ -1097,7 +1374,7 @@ fn eq_graph(ui: &mut Ui, p: &mut Params, selected: &mut Option<usize>, on: bool)
             _ => (p.eq_hs_f, p.eq_hs_g) = (next.0, next.1),
         }
         let hot = response.hovered() || response.dragged() || *selected == Some(i);
-        painter.circle(at, if hot { 8.5 } else { 7.0 }, BAND_COLORS[i].gamma_multiply(if on { 1.0 } else { 0.45 }), Stroke::new(2.0, if hot { TEXT } else { CARD }));
+        painter.circle(at, if hot { 8.5 } else { 7.0 }, BAND_COLORS[i].gamma_multiply(if on { 1.0 } else { 0.45 }), Stroke::new(2.0f32, if hot { TEXT } else { CARD }));
         if response.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
         }
@@ -1115,7 +1392,7 @@ fn eq_graph(ui: &mut Ui, p: &mut Params, selected: &mut Option<usize>, on: bool)
             }
             RichText::new(parts.join("   \u{00B7}   ")).size(12.5).color(BAND_COLORS[i])
         }
-        None => RichText::new("Select a point to see its values").size(12.5).color(MUTED),
+        None => RichText::new("Drag the points, scroll on a bell to set its width").size(12.5).color(MUTED),
     };
     ui.label(text);
 }

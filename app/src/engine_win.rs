@@ -1,12 +1,15 @@
 use super::{read_take, Recorder, Shared, CABLE_MIC, CABLE_PLAYBACK};
+use crate::state::Settings;
 use crate::asio::{self, AsioInput};
-use crate::monitor::FastOutput;
+use crate::output::Output;
 use micfx_dsp::{db, Chain};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use wasapi::*;
+use windows::core::w;
+use windows::Win32::System::Threading::AvSetMmThreadCharacteristicsW;
 
 type WasapiRes<T> = Result<T, WasapiError>;
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
@@ -17,8 +20,10 @@ const READ_WAIT: Duration = Duration::from_millis(500);
 
 const RATE: usize = 48000;
 const CH: usize = 2;
-// more than this waiting in an output is pure delay, so the block is dropped instead
-const MAX_QUEUE: usize = RATE * 12 / 1000;
+// a mic on its own clock keeps this much waiting, its blocks arrive at other times than the lead's
+const CUSHION: usize = RATE / 100;
+// and past this much more the oldest part is dropped, so its delay can't grow
+const SLACK: usize = RATE / 50;
 
 fn format() -> WaveFormat {
     WaveFormat::new(32, 32, &SampleType::Float, RATE, CH, None)
@@ -73,68 +78,22 @@ fn find(direction: Direction, wanted: &str) -> WasapiRes<Device> {
     get_default_device(&direction)
 }
 
-struct Output {
-    client: AudioClient,
-    render: AudioRenderClient,
+/// A mic by name, None when it isn't connected. Unlike outputs a missing mic is not swapped
+/// for the default one: with several live that would record the same mic twice.
+fn find_mic(wanted: &str) -> WasapiRes<Option<Device>> {
+    if wanted.is_empty() {
+        return get_default_device(&Direction::Capture).map(Some);
+    }
+    for device in &DeviceCollection::new(&Direction::Capture)? {
+        let device = device?;
+        if device.get_friendlyname().map(|n| n.contains(wanted)).unwrap_or(false) {
+            return Ok(Some(device));
+        }
+    }
+    Ok(None)
 }
 
-impl Output {
-    fn open(device: &Device) -> WasapiRes<Self> {
-        let mut client = device.get_iaudioclient()?;
-        client.initialize_client(&format(), &Direction::Render, &StreamMode::PollingShared { autoconvert: true, buffer_duration_hns: 100_000 })?;
-        let render = client.get_audiorenderclient()?;
-        client.start_stream()?;
-        Ok(Output { client, render })
-    }
-
-    fn write(&self, mono: &[f32], volume: f32) -> WasapiRes<()> {
-        if self.client.get_current_padding()? as usize > MAX_QUEUE {
-            return Ok(());
-        }
-        let n = mono.len().min(self.client.get_available_space_in_frames()? as usize);
-        let mut bytes = Vec::with_capacity(n * CH * 4);
-        for s in &mono[..n] {
-            let v = (s * volume).to_le_bytes();
-            for _ in 0..CH {
-                bytes.extend_from_slice(&v);
-            }
-        }
-        self.render.write_to_device(n, &bytes, None)
-    }
-}
-
-/// "Hear myself". Fast when the headphones mix at our rate, the ordinary output otherwise.
-enum Monitor {
-    Fast(FastOutput),
-    Plain(Output),
-}
-
-impl Monitor {
-    fn open(device: &Device) -> Res<Self> {
-        match FastOutput::open(&device.get_id()?, RATE)? {
-            Some(fast) => Ok(Monitor::Fast(fast)),
-            None => Ok(Monitor::Plain(Output::open(device)?)),
-        }
-    }
-
-    /// What the status line says about it.
-    fn label(&self) -> String {
-        match self {
-            Monitor::Fast(fast) => format!(", hear myself every {:.1} ms", fast.period_ms()),
-            Monitor::Plain(_) => ", hear myself every 10 ms".into(),
-        }
-    }
-
-    fn write(&mut self, mono: &[f32], volume: f32) -> Res<()> {
-        match self {
-            Monitor::Fast(fast) => fast.write(mono, volume)?,
-            Monitor::Plain(plain) => plain.write(mono, volume)?,
-        }
-        Ok(())
-    }
-}
-
-/// Where the voice comes from.
+/// Where a voice comes from.
 enum Mic {
     Wasapi { client: AudioClient, event: Handle, capture: AudioCaptureClient, bytes: VecDeque<u8> },
     Asio(AsioInput),
@@ -147,7 +106,7 @@ struct OpenMic {
 }
 
 impl Mic {
-    /// None when the only thing to record from is the cable's own output.
+    /// None when the mic isn't connected, or the only thing to record from is the cable's own output.
     fn open(input: &str) -> Res<Option<OpenMic>> {
         if let Some(driver) = input.strip_prefix(ASIO_PREFIX) {
             let asio = AsioInput::open(driver, RATE)?;
@@ -158,7 +117,10 @@ impl Mic {
         // "loopback:<output name>" records what an output plays, for testing without a microphone
         let (device, loopback) = match input.strip_prefix("loopback:") {
             Some(name) => (find(Direction::Render, name)?, true),
-            None => (find(Direction::Capture, input)?, false),
+            None => match find_mic(input)? {
+                Some(device) => (device, false),
+                None => return Ok(None),
+            },
         };
         let label = device.get_friendlyname()?;
         if !loopback && label.contains(CABLE_MIC) {
@@ -180,13 +142,22 @@ impl Mic {
         Ok(())
     }
 
-    /// Puts what arrived into `mono`. False when nothing came within the wait.
+    /// Waits for the next block and puts it into `mono`. False when nothing came within the wait.
     fn read(&mut self, mono: &mut Vec<f32>) -> Res<bool> {
+        self.take(mono, READ_WAIT)
+    }
+
+    /// Puts whatever arrived since the last call into `mono`, without waiting.
+    fn drain(&mut self, mono: &mut Vec<f32>) -> Res<()> {
+        self.take(mono, Duration::ZERO).map(|_| ())
+    }
+
+    fn take(&mut self, mono: &mut Vec<f32>, wait: Duration) -> Res<bool> {
         mono.clear();
         match self {
-            Mic::Asio(asio) => Ok(asio.read(mono, READ_WAIT)),
+            Mic::Asio(asio) => Ok(asio.read(mono, wait)),
             Mic::Wasapi { event, capture, bytes, .. } => {
-                if event.wait_for_event(READ_WAIT.as_millis() as u32).is_err() {
+                if !wait.is_zero() && event.wait_for_event(wait.as_millis() as u32).is_err() {
                     return Ok(false);
                 }
                 while capture.get_next_packet_size()?.unwrap_or(0) > 0 {
@@ -214,35 +185,120 @@ impl Mic {
     }
 }
 
-/// "Hear myself" plays on its own output, or on the main speaker when none is picked.
-fn monitor_target(settings: &crate::state::Settings) -> &str {
-    if settings.monitor_output.is_empty() { settings.main_output() } else { &settings.monitor_output }
+fn output_id(name: &str) -> Res<String> {
+    Ok(find(Direction::Render, name)?.get_id()?)
 }
 
-/// One run of the audio path, until a setting changes that needs the outputs reopened.
-/// Switching mics only swaps the microphone, so the voice is back within a few blocks.
+/// "Hear myself" plays on every speaker that is on, the default one when none is picked. An
+/// unplugged speaker is left out rather than swapped for the default, which would play it twice.
+fn open_monitors(settings: &Settings) -> Res<Vec<Output>> {
+    if settings.outputs.is_empty() {
+        return Ok(vec![Output::open_fast(&get_default_device(&Direction::Render)?.get_id()?, RATE)?]);
+    }
+    let all = DeviceCollection::new(&Direction::Render)?;
+    let mut monitors = Vec::new();
+    for device in &all {
+        let device = device?;
+        let name = device.get_friendlyname()?;
+        if settings.outputs.iter().any(|o| *o == name) {
+            monitors.push(Output::open_fast(&device.get_id()?, RATE)?);
+        }
+    }
+    Ok(monitors)
+}
+
+/// One live mic with its own effects.
+struct Source {
+    name: String,
+    mic: Mic,
+    label: String,
+    chain: Chain,
+    volume: f32,
+    /// What a mic on its own clock captured that the mix hasn't used yet.
+    waiting: VecDeque<f32>,
+    primed: bool,
+    block: Vec<f32>,
+}
+
+impl Source {
+    /// Fills `block` with `n` samples from a mic that isn't the one setting the pace. It only
+    /// starts once a cushion has built up, and after running dry it waits for one again.
+    fn follow(&mut self, n: usize, scratch: &mut Vec<f32>) -> Res<()> {
+        self.mic.drain(scratch)?;
+        self.waiting.extend(scratch.iter());
+        if self.waiting.len() > n + CUSHION + SLACK {
+            let extra = self.waiting.len() - n - CUSHION;
+            self.waiting.drain(..extra);
+        }
+        if !self.primed && self.waiting.len() >= n + CUSHION {
+            self.primed = true;
+        }
+        self.block.clear();
+        if self.primed {
+            let take = n.min(self.waiting.len());
+            self.block.extend(self.waiting.drain(..take));
+            self.primed = take == n;
+        }
+        self.block.resize(n, 0.0);
+        Ok(())
+    }
+}
+
+/// Opens every live mic that is connected. The second value is true when some live mic wasn't.
+fn open_live_mics(settings: &Settings) -> Res<(Vec<Source>, bool)> {
+    let mut sources = Vec::new();
+    let mut missing = false;
+    for name in &settings.live_mics {
+        match Mic::open(name)? {
+            Some(OpenMic { mic, label }) => sources.push(Source {
+                name: name.clone(),
+                mic,
+                label,
+                chain: Chain::new(settings.mic_params(name)),
+                volume: db(settings.mic_volume(name)),
+                waiting: VecDeque::new(),
+                primed: false,
+                block: Vec::with_capacity(RATE / 50),
+            }),
+            None => missing = true,
+        }
+    }
+    Ok((sources, missing))
+}
+
+fn peak(block: &[f32]) -> f32 {
+    block.iter().fold(0.0f32, |m, v| m.max(v.abs()))
+}
+
+/// One run of the audio path, until a setting changes that needs the devices reopened. The first
+/// live mic sets the pace, the others are read in between and mixed in.
 fn session(shared: &Arc<Shared>) -> Res<()> {
     let mut settings = shared.settings.lock().unwrap().clone();
     let seen = shared.version.load(Ordering::Acquire);
 
-    let Some(OpenMic { mut mic, mut label }) = Mic::open(&settings.input)? else {
-        shared.set_status("No microphone found");
+    let (mut sources, missing) = open_live_mics(&settings)?;
+    if sources.is_empty() {
+        shared.set_status(if settings.live_mics.is_empty() { "No mic is live" } else { "No live mic is connected" });
         std::thread::sleep(Duration::from_secs(2));
         return Ok(());
-    };
+    }
 
-    let cable = Output::open(&find(Direction::Render, CABLE_PLAYBACK)?)?;
-    let mut monitor = if settings.monitor { Some(Monitor::open(&find(Direction::Render, monitor_target(&settings))?)?) } else { None };
+    let mut cable = Output::open_steady(&output_id(CABLE_PLAYBACK)?, RATE)?;
+    let mut monitors = if settings.monitor { open_monitors(&settings)? } else { Vec::new() };
     let mut monitor_volume = db(settings.monitor_volume);
 
-    let mut chain = Chain::new(&settings.params);
     let mut recorder: Option<Recorder> = None;
-    mic.start()?;
+    for source in &sources {
+        source.mic.start()?;
+    }
     shared.running.store(true, Ordering::Relaxed);
-    let monitor_label = monitor.as_ref().map(Monitor::label).unwrap_or_default();
-    shared.set_status(format!("Processing {label}{monitor_label}"));
+    let monitor_label = monitors.first().map(|out| format!(", hear myself every {:.1} ms", out.period_ms())).unwrap_or_default();
+    let labels: Vec<&str> = sources.iter().map(|s| s.label.as_str()).collect();
+    shared.set_status(format!("Processing {}{monitor_label}", labels.join(" + ")));
 
-    let mut mono = Vec::with_capacity(RATE / 50);
+    let mut lead = Vec::with_capacity(RATE / 50);
+    let mut scratch = Vec::with_capacity(RATE / 50);
+    let mut mix = Vec::with_capacity(RATE / 50);
     let mut to_cable = Vec::with_capacity(RATE / 50);
     let mut current = seen;
     loop {
@@ -253,38 +309,54 @@ fn session(shared: &Arc<Shared>) -> Res<()> {
         if now != current {
             current = now;
             let s = shared.settings.lock().unwrap().clone();
-            if !s.enabled || s.monitor != settings.monitor || monitor_target(&s) != monitor_target(&settings) {
+            // a missing mic may have been plugged in, the window bumps the version when devices change
+            if !s.enabled || s.live_mics != settings.live_mics || missing || s.monitor != settings.monitor || (s.monitor && s.outputs != settings.outputs) {
                 return Ok(());
             }
-            if s.input != settings.input {
-                // the old mic is closed before the new one opens, ASIO drivers allow only one
-                drop(mic);
-                let Some(next) = Mic::open(&s.input)? else { return Ok(()) };
-                (mic, label) = (next.mic, next.label);
-                mic.start()?;
-                shared.set_status(format!("Processing {label}{monitor_label}"));
+            for source in &mut sources {
+                source.chain.set(s.mic_params(&source.name));
+                source.volume = db(s.mic_volume(&source.name));
             }
-            chain.set(&s.params);
             monitor_volume = db(s.monitor_volume);
             settings = s;
         }
-        if mic.wants_reset() {
+        if sources.iter().any(|s| s.mic.wants_reset()) {
             return Ok(());
         }
-        if !mic.read(&mut mono)? {
+        if !sources[0].mic.read(&mut lead)? {
             continue;
         }
-        Shared::note_peak(&shared.in_peak, mono.iter().fold(0.0f32, |m, v| m.max(v.abs())));
-        chain.process(&mut mono);
-        Shared::note_peak(&shared.out_peak, mono.iter().fold(0.0f32, |m, v| m.max(v.abs())));
+        let n = lead.len();
+        mix.clear();
+        mix.resize(n, 0.0);
+        for (i, source) in sources.iter_mut().enumerate() {
+            if i == 0 {
+                source.block.clear();
+                source.block.extend_from_slice(&lead);
+            } else {
+                source.follow(n, &mut scratch)?;
+            }
+            let edited = source.name == settings.input;
+            if edited {
+                Shared::note_peak(&shared.in_peak, peak(&source.block));
+            }
+            source.chain.process(&mut source.block);
+            if edited {
+                Shared::note_peak(&shared.out_peak, peak(&source.block));
+            }
+            shared.note_mic_peak(&source.name, peak(&source.block) * source.volume);
+            for (m, v) in mix.iter_mut().zip(&source.block) {
+                *m += v * source.volume;
+            }
+        }
 
         // a shared app goes to the others only: it already plays on the speakers
         to_cable.clear();
-        to_cable.extend_from_slice(&mono);
+        to_cable.extend_from_slice(&mix);
         crate::share::mix_into(&mut to_cable);
         cable.write(&to_cable, 1.0)?;
-        if let Some(out) = &mut monitor {
-            out.write(&mono, monitor_volume)?;
+        for out in &mut monitors {
+            out.write(&mix, monitor_volume)?;
         }
 
         let want = shared.recording.load(Ordering::Relaxed);
@@ -292,7 +364,7 @@ fn session(shared: &Arc<Shared>) -> Res<()> {
             let preset = shared.settings.lock().unwrap().preset.clone();
             recorder = Some(Recorder::new(if preset.is_empty() { "Custom".into() } else { preset }));
         }
-        let full = recorder.as_mut().map_or(false, |r| !r.push(&mono));
+        let full = recorder.as_mut().map_or(false, |r| !r.push(&mix));
         if recorder.is_some() && (!want || full) {
             shared.recording.store(false, Ordering::Relaxed);
             *shared.take_done.lock().unwrap() = recorder.take().and_then(Recorder::finish);
@@ -303,6 +375,9 @@ fn session(shared: &Arc<Shared>) -> Res<()> {
 pub fn start(shared: Arc<Shared>) {
     std::thread::spawn(move || {
         let _ = initialize_mta();
+        // without this a game or a build takes the processor for longer than the outputs have sound waiting
+        let mut task = 0;
+        let _ = unsafe { AvSetMmThreadCharacteristicsW(w!("Pro Audio"), &mut task) };
         while !shared.quit.load(Ordering::Relaxed) {
             if !shared.settings.lock().unwrap().enabled {
                 shared.running.store(false, Ordering::Relaxed);

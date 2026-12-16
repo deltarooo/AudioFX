@@ -1,15 +1,24 @@
-//! "Hear myself" on the shortest shared mode period the headphones allow. Shared mode, so
-//! other programs keep playing on them.
+//! Where the voice goes: the cable and "hear myself". Shared mode, so other programs keep
+//! playing on the same device.
 use windows::core::{Result, HSTRING};
-use windows::Win32::Media::Audio::{IAudioClient3, IAudioRenderClient, IMMDeviceEnumerator, MMDeviceEnumerator};
+use windows::Win32::Media::Audio::{
+    IAudioClient3, IAudioRenderClient, IMMDeviceEnumerator, MMDeviceEnumerator, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
+    AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, WAVEFORMATEX,
+};
 use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_ALL};
 
 // how many incoming blocks wait on top of one period, against late wake-ups
 const SPARE_BLOCKS: usize = 2;
 // the queue length is averaged over about this many writes before it is corrected
 const AVERAGE_OVER: f32 = 200.0;
+const STEADY_BUFFER_MS: usize = 60;
+const STEADY_CHANNELS: usize = 2;
+const FORMAT_FLOAT: u16 = 3;
+const SAMPLE_BYTES: usize = 4;
+// Windows counts audio time in 100 ns units
+const UNITS_PER_MS: usize = 10_000;
 
-pub struct FastOutput {
+pub struct Output {
     client: IAudioClient3,
     render: IAudioRenderClient,
     rate: usize,
@@ -20,28 +29,34 @@ pub struct FastOutput {
     block: Vec<f32>,
 }
 
-impl FastOutput {
-    /// None when the device does not mix 32 bit float at `rate`.
-    pub fn open(device_id: &str, rate: usize) -> Result<Option<Self>> {
+impl Output {
+    /// Windows' usual period and a roomy buffer, converted to whatever the device mixes at.
+    pub fn open_steady(device_id: &str, rate: usize) -> Result<Self> {
+        Self::open(device_id, rate, false)
+    }
+
+    /// The shortest period the device allows, or a steady one when it doesn't mix at `rate`.
+    pub fn open_fast(device_id: &str, rate: usize) -> Result<Self> {
+        Self::open(device_id, rate, true)
+    }
+
+    fn open(device_id: &str, rate: usize, fast: bool) -> Result<Self> {
         unsafe {
             let all: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
             let client: IAudioClient3 = all.GetDevice(&HSTRING::from(device_id))?.Activate(CLSCTX_ALL, None)?;
             let format = client.GetMixFormat()?;
             let (mix_rate, bits, channels) = ((*format).nSamplesPerSec as usize, (*format).wBitsPerSample, (*format).nChannels as usize);
-            if mix_rate != rate || bits != 32 {
-                CoTaskMemFree(Some(format as *const _));
-                return Ok(None);
-            }
-            let (mut default, mut fundamental, mut min, mut max) = (0u32, 0u32, 0u32, 0u32);
-            let started = client
-                .GetSharedModeEnginePeriod(format, &mut default, &mut fundamental, &mut min, &mut max)
-                .and_then(|_| client.InitializeSharedAudioStream(0, min, format, None));
+            let opened = if fast && mix_rate == rate && bits == 32 {
+                start_fast(&client, format).map(|period| (period, channels))
+            } else {
+                start_steady(&client, rate).map(|period| (period, STEADY_CHANNELS))
+            };
             CoTaskMemFree(Some(format as *const _));
-            started?;
+            let (period, channels) = opened?;
             let render: IAudioRenderClient = client.GetService()?;
             let capacity = client.GetBufferSize()? as usize;
             client.Start()?;
-            Ok(Some(FastOutput { client, render, rate, channels, period: min as usize, capacity, usual_queue: 0.0, block: Vec::new() }))
+            Ok(Output { client, render, rate, channels, period, capacity, usual_queue: 0.0, block: Vec::new() })
         }
     }
 
@@ -54,7 +69,8 @@ impl FastOutput {
         if mono.is_empty() {
             return Ok(());
         }
-        let wanted = self.period + SPARE_BLOCKS * mono.len();
+        // a short period comes with a small buffer, a block still has to fit on top
+        let wanted = (self.period + SPARE_BLOCKS * mono.len()).min(self.capacity.saturating_sub(mono.len()));
         let queued = unsafe { self.client.GetCurrentPadding()? } as usize;
         if queued > 2 * wanted {
             return Ok(());
@@ -80,7 +96,7 @@ impl FastOutput {
         }
     }
 
-    /// The microphone and the headphones each count time themselves, so the queue slowly
+    /// The microphone and the output each count time themselves, so the queue slowly
     /// grows or shrinks. One sample less or more per block keeps it in place.
     fn follow_clock(&mut self, wanted: f32) {
         let slack = self.period as f32 / 4.0;
@@ -96,4 +112,31 @@ impl FastOutput {
             self.usual_queue += 1.0;
         }
     }
+}
+
+/// Opens on the device's own format and shortest period. Returns the period in frames.
+unsafe fn start_fast(client: &IAudioClient3, format: *const WAVEFORMATEX) -> Result<usize> {
+    let (mut default, mut fundamental, mut min, mut max) = (0u32, 0u32, 0u32, 0u32);
+    client.GetSharedModeEnginePeriod(format, &mut default, &mut fundamental, &mut min, &mut max)?;
+    client.InitializeSharedAudioStream(0, min, format, None)?;
+    Ok(min as usize)
+}
+
+/// Opens at `rate` and leaves the conversion to Windows. Returns the period in frames.
+unsafe fn start_steady(client: &IAudioClient3, rate: usize) -> Result<usize> {
+    let frame_bytes = STEADY_CHANNELS * SAMPLE_BYTES;
+    let format = WAVEFORMATEX {
+        wFormatTag: FORMAT_FLOAT,
+        nChannels: STEADY_CHANNELS as u16,
+        nSamplesPerSec: rate as u32,
+        nAvgBytesPerSec: (rate * frame_bytes) as u32,
+        nBlockAlign: frame_bytes as u16,
+        wBitsPerSample: (SAMPLE_BYTES * 8) as u16,
+        cbSize: 0,
+    };
+    let mut period = 0i64;
+    client.GetDevicePeriod(Some(&mut period), None)?;
+    let flags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+    client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, (STEADY_BUFFER_MS * UNITS_PER_MS) as i64, 0, &format, None)?;
+    Ok(period as usize * rate / (1000 * UNITS_PER_MS))
 }

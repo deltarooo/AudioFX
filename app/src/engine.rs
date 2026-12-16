@@ -1,7 +1,9 @@
-﻿//! The audio side. One thread captures the microphone, runs the effect chain and writes the
-//! result into the virtual cable, and to the headphones too when monitoring is on.
+﻿//! The audio side. One thread captures every live mic, runs each through its own effect chain,
+//! mixes them and writes the result into the virtual cable, and to the headphones too when
+//! monitoring is on.
 use crate::state::{self, Settings, Take};
 use micfx_dsp::Params;
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -14,8 +16,11 @@ pub struct Shared {
     pub settings: Mutex<Settings>,
     /// Bumped on every settings change so the audio thread only looks when it has to.
     pub version: AtomicU64,
+    /// Levels of the mic being edited, before and after its effects.
     pub in_peak: AtomicU32,
     pub out_peak: AtomicU32,
+    /// What each live mic adds to the mix since the window last looked, linear.
+    pub mic_peaks: Mutex<BTreeMap<String, f32>>,
     pub running: AtomicBool,
     pub status: Mutex<String>,
     /// Problems with the speakers, empty when there are none.
@@ -32,6 +37,7 @@ impl Shared {
             version: AtomicU64::new(1),
             in_peak: AtomicU32::new(0),
             out_peak: AtomicU32::new(0),
+            mic_peaks: Mutex::new(BTreeMap::new()),
             running: AtomicBool::new(false),
             status: Mutex::new(String::new()),
             speaker_status: Mutex::new(String::new()),
@@ -63,6 +69,16 @@ impl Shared {
     /// Highest level since the last call, as a linear amplitude.
     pub fn take_peak(slot: &AtomicU32) -> f32 {
         f32::from_bits(slot.swap(0, Ordering::Relaxed))
+    }
+
+    pub fn note_mic_peak(&self, name: &str, value: f32) {
+        let mut peaks = self.mic_peaks.lock().unwrap();
+        let peak = peaks.entry(name.to_string()).or_insert(0.0);
+        *peak = peak.max(value);
+    }
+
+    pub fn take_mic_peaks(&self) -> BTreeMap<String, f32> {
+        std::mem::take(&mut *self.mic_peaks.lock().unwrap())
     }
 
     pub fn note_peak(slot: &AtomicU32, value: f32) {

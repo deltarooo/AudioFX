@@ -10,27 +10,8 @@ pub fn clock(unix: u64) -> String {
     format!("{name} {:02}:{:02}:{:02}", secs / 3600, secs % 3600 / 60, secs % 60)
 }
 
-/// The app icon: an amber disc with a dark microphone, drawn here so no image file is needed.
-pub fn icon_rgba() -> (Vec<u8>, u32) {
-    let n = 64i32;
-    let mut rgba = vec![0u8; (n * n * 4) as usize];
-    for y in 0..n {
-        for x in 0..n {
-            let (dx, dy) = ((x as f32 - 31.5) / 2.0, (y as f32 - 31.5) / 2.0);
-            let inside = dx * dx + dy * dy <= 15.5 * 15.5;
-            let capsule = dx.abs() <= 3.5 && (-8.0..=3.0).contains(&dy) || (dx * dx + (dy + 8.0) * (dy + 8.0)).sqrt() <= 3.5 || (dx * dx + (dy - 3.0) * (dy - 3.0)).sqrt() <= 3.5;
-            let arc = (dx * dx + (dy - 1.5) * (dy - 1.5)).sqrt();
-            let cup = dy >= 1.5 && (6.2..=7.9).contains(&arc);
-            let stem = dx.abs() <= 0.9 && (8.5..=11.5).contains(&dy) || dx.abs() <= 3.5 && (11.0..=12.6).contains(&dy);
-            let i = ((y * n + x) * 4) as usize;
-            if inside {
-                let dark = capsule || cup || stem;
-                rgba[i..i + 4].copy_from_slice(if dark { &[20, 22, 26, 255] } else { &[232, 182, 86, 255] });
-            }
-        }
-    }
-    (rgba, n as u32)
-}
+/// Pixels of the icon given to the window and the tray, Windows scales it from there.
+pub const ICON_SIZE: u32 = 64;
 
 #[cfg(windows)]
 mod imp {
@@ -120,8 +101,8 @@ mod imp {
     }
 
     fn icon() -> Icon {
-        let (rgba, size) = super::icon_rgba();
-        Icon::from_rgba(rgba, size, size).unwrap()
+        let size = super::ICON_SIZE;
+        Icon::from_rgba(crate::icon::draw(size), size, size).unwrap()
     }
 
     /// Has to be called on the thread that runs the window.

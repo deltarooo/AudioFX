@@ -5,11 +5,12 @@
 mod asio;
 mod cable;
 mod engine;
+mod icon;
 mod install;
 #[cfg(windows)]
-mod monitor;
-#[cfg(windows)]
 mod music;
+#[cfg(windows)]
+mod output;
 #[cfg(windows)]
 mod share;
 #[cfg(windows)]
@@ -96,11 +97,11 @@ fn main() {
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("AudioFX")
-            .with_inner_size([1140.0, 820.0])
-            .with_min_inner_size([940.0, 560.0])
+            .with_inner_size([1280.0, 840.0])
+            .with_min_inner_size([1080.0, 620.0])
             .with_icon(std::sync::Arc::new({
-                let (rgba, size) = system::icon_rgba();
-                eframe::egui::IconData { rgba, width: size, height: size }
+                let size = system::ICON_SIZE;
+                eframe::egui::IconData { rgba: icon::draw(size), width: size, height: size }
             }))
             .with_visible(!hidden),
         ..Default::default()
