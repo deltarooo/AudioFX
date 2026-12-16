@@ -153,6 +153,26 @@ mod imp {
         Icon::from_rgba(crate::icon::draw(size), size, size).unwrap()
     }
 
+    /// Windows' own folder picker. Blocks until it closes, so call it off the window thread.
+    pub fn pick_folder(start: &Path) -> Option<std::path::PathBuf> {
+        use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED};
+        use windows::Win32::UI::Shell::{FileOpenDialog, IFileOpenDialog, IShellItem, SHCreateItemFromParsingName, FOS_PICKFOLDERS, SIGDN_FILESYSPATH};
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+            dialog.SetOptions(dialog.GetOptions().ok()? | FOS_PICKFOLDERS).ok()?;
+            let _ = dialog.SetTitle(w!("Where should takes be saved?"));
+            if let Ok(folder) = SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(start.as_os_str()), None) {
+                let _ = dialog.SetFolder(&folder);
+            }
+            dialog.Show(window()).ok()?;
+            let raw = dialog.GetResult().ok()?.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+            let path = raw.to_string().ok();
+            CoTaskMemFree(Some(raw.0 as *const _));
+            path.map(std::path::PathBuf::from)
+        }
+    }
+
     /// Has to be called on the thread that runs the window.
     pub fn start_tray() {
         let menu = Menu::new();
@@ -202,10 +222,13 @@ mod imp {
         false
     }
     pub fn open(_target: &str) {}
+    pub fn pick_folder(_start: &Path) -> Option<std::path::PathBuf> {
+        None
+    }
     pub fn start_tray() {}
 }
 
-pub use imp::{autostart_enabled, first_instance, hide_to_tray, set_autostart, set_autostart_for, start_tray, notify, set_app_id, window_shown};
+pub use imp::{autostart_enabled, first_instance, hide_to_tray, notify, pick_folder, set_app_id, set_autostart, set_autostart_for, start_tray, window_shown};
 use imp::offset_seconds;
 
 pub fn open_folder(path: &Path) {

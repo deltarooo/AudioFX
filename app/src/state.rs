@@ -1,7 +1,12 @@
 use micfx_dsp::Params;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+// the recorder and the window both ask for the takes folder, this is the one Settings::load
+// and set_takes_folder keep it in
+static TAKES_FOLDER: Mutex<String> = Mutex::new(String::new());
 
 /// Everything that is saved between runs. The effect settings sit flat in the same file,
 /// under the same names the Linux plugin uses.
@@ -32,6 +37,8 @@ pub struct Settings {
     pub autostart: bool,
     /// The first-start setup was finished or skipped.
     pub setup_done: bool,
+    /// Where takes are saved, empty for the folder next to the settings.
+    pub takes_folder: String,
     pub preset: String,
     #[serde(flatten)]
     pub params: Params,
@@ -62,6 +69,7 @@ impl Default for Settings {
             music_device: String::new(),
             autostart: false,
             setup_done: false,
+            takes_folder: String::new(),
             preset: "Flat".into(),
             params: Params::default(),
         }
@@ -167,8 +175,41 @@ fn copy_dir(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()>
     Ok(())
 }
 
-pub fn takes_dir() -> PathBuf {
+pub fn default_takes_dir() -> PathBuf {
     dir().join("takes")
+}
+
+pub fn takes_dir() -> PathBuf {
+    let folder = TAKES_FOLDER.lock().unwrap();
+    if folder.is_empty() { default_takes_dir() } else { PathBuf::from(&*folder) }
+}
+
+/// Moves the takes into `folder` and saves new ones there from now on. An empty folder means
+/// the default one.
+pub fn set_takes_folder(folder: &str, files: &[String]) -> Result<(), String> {
+    let from = takes_dir();
+    let to = if folder.is_empty() { default_takes_dir() } else { PathBuf::from(folder) };
+    if to == from {
+        return Ok(());
+    }
+    std::fs::create_dir_all(&to).map_err(|e| format!("Can't use {}: {e}", to.display()))?;
+    for file in files {
+        move_file(&from.join(file), &to.join(file)).map_err(|e| format!("Couldn't move {file}: {e}"))?;
+    }
+    *TAKES_FOLDER.lock().unwrap() = folder.to_string();
+    Ok(())
+}
+
+fn move_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    if !from.exists() {
+        return Ok(());
+    }
+    // renaming fails across drives, copying works everywhere
+    if std::fs::rename(from, to).is_err() {
+        std::fs::copy(from, to)?;
+        std::fs::remove_file(from)?;
+    }
+    Ok(())
 }
 
 fn read<T: serde::de::DeserializeOwned + Default>(name: &str) -> T {
@@ -205,6 +246,7 @@ impl Settings {
         if raw.get("setup_done").is_none() && raw.is_object() {
             s.setup_done = true;
         }
+        *TAKES_FOLDER.lock().unwrap() = s.takes_folder.clone();
         s
     }
 
@@ -241,4 +283,21 @@ pub fn load_takes() -> Vec<Take> {
 
 pub fn save_takes(takes: &Vec<Take>) {
     write("takes.json", takes);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn takes_move_with_their_folder() {
+        let root = std::env::temp_dir().join(format!("audiofx-takes-{}", std::process::id()));
+        let (first, second) = (root.join("first"), root.join("second"));
+        set_takes_folder(&first.display().to_string(), &[]).unwrap();
+        std::fs::write(first.join("take-1.wav"), b"x").unwrap();
+        set_takes_folder(&second.display().to_string(), &["take-1.wav".into(), "gone.wav".into()]).unwrap();
+        assert_eq!(takes_dir(), second);
+        assert!(second.join("take-1.wav").exists() && !first.join("take-1.wav").exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }

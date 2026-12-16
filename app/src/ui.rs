@@ -177,6 +177,9 @@ pub struct App {
     updater: crate::update::Updater,
     /// The newest version the update screen has already opened for by itself.
     announced: String,
+    /// The folder picker for takes, while it is open.
+    folder_pick: Option<std::sync::mpsc::Receiver<Option<std::path::PathBuf>>>,
+    takes_folder_problem: String,
 }
 
 impl App {
@@ -192,6 +195,8 @@ impl App {
             cable: crate::setup::CableSetup::new(),
             updater: crate::update::Updater::new(),
             announced: String::new(),
+            folder_pick: None,
+            takes_folder_problem: String::new(),
             shared,
             saved: settings.clone(),
             settings,
@@ -299,6 +304,7 @@ impl eframe::App for App {
         }
         self.tick();
         let before = self.settings.clone();
+        self.takes_folder_picked();
         let panel = |x: i8, y: i8| egui::Frame::new().fill(BG).inner_margin(Margin::symmetric(x, y));
         egui::TopBottomPanel::top("header").exact_height(60.0).frame(panel(20, 0)).show(ctx, |ui| self.header(ui));
         egui::SidePanel::left("mics").exact_width(MIC_PANEL_WIDTH).resizable(false).frame(panel(16, 20)).show(ctx, |ui| {
@@ -375,11 +381,64 @@ impl App {
                 crate::system::open_folder(&state::takes_dir());
             }
             ui.add_space(4.0);
+            self.takes_folder_row(ui);
+            ui.add_space(4.0);
             if link(ui, &format!("Version {}, check for updates", crate::update::current_version()), TEXT) {
                 self.updater.check();
                 self.overlay = Some(Overlay::Update);
             }
         });
+    }
+
+    fn takes_folder_row(&mut self, ui: &mut Ui) {
+        let folder = state::takes_dir();
+        ui.label(RichText::new("Takes are saved in").size(12.0).color(FAINT));
+        let path = folder.display().to_string();
+        ui.add(egui::Label::new(RichText::new(&path).size(12.0).color(MUTED)).truncate()).on_hover_text(&path);
+        ui.horizontal(|ui| {
+            if self.folder_pick.is_some() {
+                ui.label(RichText::new("Picking a folder...").size(12.5).color(MUTED));
+            } else if link(ui, "Change folder", TEXT) {
+                let (send, receive) = std::sync::mpsc::channel();
+                std::thread::spawn(move || {
+                    let _ = send.send(crate::system::pick_folder(&folder));
+                });
+                self.folder_pick = Some(receive);
+            }
+            if !self.settings.takes_folder.is_empty() {
+                ui.add_space(10.0);
+                if link(ui, "Back to the default", TEXT) {
+                    self.use_takes_folder(String::new());
+                }
+            }
+        });
+        if !self.takes_folder_problem.is_empty() {
+            ui.label(RichText::new(&self.takes_folder_problem).size(12.0).color(HOT));
+        }
+    }
+
+    fn takes_folder_picked(&mut self) {
+        let Some(receive) = &self.folder_pick else { return };
+        match receive.try_recv() {
+            Ok(Some(folder)) => {
+                self.folder_pick = None;
+                self.use_takes_folder(folder.display().to_string());
+            }
+            Ok(None) | Err(std::sync::mpsc::TryRecvError::Disconnected) => self.folder_pick = None,
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+        }
+    }
+
+    /// Moves the takes over and saves new ones there. Empty for the default folder.
+    fn use_takes_folder(&mut self, folder: String) {
+        let files: Vec<String> = self.takes.iter().map(|t| t.file.clone()).collect();
+        match state::set_takes_folder(&folder, &files) {
+            Ok(()) => {
+                self.settings.takes_folder = folder;
+                self.takes_folder_problem.clear();
+            }
+            Err(problem) => self.takes_folder_problem = problem,
+        }
     }
 
     fn mics_panel(&mut self, ui: &mut Ui) {
