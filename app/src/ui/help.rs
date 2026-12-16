@@ -358,7 +358,7 @@ impl App {
                 }
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if link(ui, "Close", TEXT) {
+                if link(ui, if release.is_some() { "Later" } else { "Close" }, TEXT) {
                     self.overlay = None;
                 }
                 if matches!(state, UpdateState::UpToDate | UpdateState::Failed(_)) {
@@ -375,6 +375,16 @@ impl App {
                 }
             });
         });
+    }
+
+    /// Opens the update screen once per new version. Closing it leaves the pill in the header.
+    pub(super) fn announce_update(&mut self) {
+        if let UpdateState::Available(release) = self.updater.state() {
+            if release.version != self.announced && self.overlay.is_none() {
+                self.announced = release.version;
+                self.overlay = Some(Overlay::Update);
+            }
+        }
     }
 
     /// Shown in the header when there is something to update to.

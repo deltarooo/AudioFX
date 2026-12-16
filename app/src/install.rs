@@ -13,6 +13,9 @@ mod imp {
     use std::process::Command;
     use windows::core::{w, Interface, HSTRING, PCWSTR};
     use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, IPersistFile, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED};
+    use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
+    use windows::Win32::Storage::EnhancedStorage::PKEY_AppUserModel_ID;
+    use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
     use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
     use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, IDYES, MB_ICONINFORMATION, MB_ICONQUESTION, MB_OK, MB_YESNO};
 
@@ -69,6 +72,9 @@ mod imp {
             if let Some(dir) = target.parent() {
                 link.SetWorkingDirectory(&HSTRING::from(dir.as_os_str()))?;
             }
+            let properties: IPropertyStore = link.cast()?;
+            properties.SetValue(&PKEY_AppUserModel_ID, &PROPVARIANT::from(system::APP_ID))?;
+            properties.Commit()?;
             let file: IPersistFile = link.cast()?;
             file.Save(PCWSTR(HSTRING::from(shortcut().as_os_str()).as_ptr()), true)
         }

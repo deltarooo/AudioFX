@@ -54,6 +54,7 @@ fn main() {
         return;
     }
 
+    system::set_app_id();
     state::adopt_old_settings();
     let mut settings = state::Settings::load();
     // the switch shows what Windows will really do, the installer or the user may have changed it

@@ -168,6 +168,8 @@ pub struct App {
     cable_found: bool,
     cable: crate::setup::CableSetup,
     updater: crate::update::Updater,
+    /// The newest version the update screen has already opened for by itself.
+    announced: String,
 }
 
 impl App {
@@ -182,6 +184,7 @@ impl App {
             cable_found,
             cable: crate::setup::CableSetup::new(),
             updater: crate::update::Updater::new(),
+            announced: String::new(),
             shared,
             saved: settings.clone(),
             settings,
@@ -219,7 +222,7 @@ impl App {
     }
 
     fn tick(&mut self) {
-        self.updater.tick();
+        self.announce_update();
         let fall = |old: f32, new: f32| new.max(old - 1.5);
         self.in_db = fall(self.in_db, to_db(Shared::take_peak(&self.shared.in_peak)));
         self.out_db = fall(self.out_db, to_db(Shared::take_peak(&self.shared.out_peak)));

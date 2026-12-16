@@ -2,7 +2,7 @@
 //! the temp folder and started with --update, which swaps the program and starts it again.
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const REPO: &str = "deltarooo/AudioFX";
 const ASSET: &str = "AudioFX-Setup.exe";
@@ -30,7 +30,6 @@ pub enum UpdateState {
 
 pub struct Updater {
     state: Arc<Mutex<UpdateState>>,
-    checked: Option<Instant>,
 }
 
 pub fn current_version() -> &'static str {
@@ -100,35 +99,53 @@ fn fetch(release: &Release) -> Result<(), String> {
     Ok(())
 }
 
+/// Asks GitHub and stores the answer. Gives the release when there is one to update to.
+fn look(state: &Mutex<UpdateState>) -> Option<Release> {
+    {
+        let mut current = state.lock().unwrap();
+        if matches!(*current, UpdateState::Checking | UpdateState::Downloading(_) | UpdateState::Ready(_)) {
+            return None;
+        }
+        *current = UpdateState::Checking;
+    }
+    let (next, found) = match latest_release() {
+        Ok(Some(release)) => (UpdateState::Available(release.clone()), Some(release)),
+        Ok(None) => (UpdateState::UpToDate, None),
+        Err(error) => (UpdateState::Failed(error), None),
+    };
+    *state.lock().unwrap() = next;
+    found
+}
+
 impl Updater {
+    /// Starts looking right away and again every few hours. Runs on its own thread so it also
+    /// happens while the window sits in the tray, which is when the Windows notification shows.
     pub fn new() -> Self {
-        Updater { state: Arc::new(Mutex::new(UpdateState::UpToDate)), checked: None }
+        let state = Arc::new(Mutex::new(UpdateState::UpToDate));
+        let watched = state.clone();
+        std::thread::spawn(move || {
+            let mut told = String::new();
+            loop {
+                if let Some(release) = look(&watched) {
+                    if release.version != told && !crate::system::window_shown() {
+                        crate::system::notify(&format!("AudioFX {} is out", release.version), "Click to see what's new and update.");
+                        told = release.version;
+                    }
+                }
+                std::thread::sleep(CHECK_EVERY);
+            }
+        });
+        Updater { state }
     }
 
     pub fn state(&self) -> UpdateState {
         self.state.lock().unwrap().clone()
     }
 
-    /// Looks again when it's been a while. Called every frame.
-    pub fn tick(&mut self) {
-        if self.checked.is_none_or(|at| at.elapsed() > CHECK_EVERY) {
-            self.check();
-        }
-    }
-
-    pub fn check(&mut self) {
-        if matches!(self.state(), UpdateState::Checking | UpdateState::Downloading(_) | UpdateState::Ready(_)) {
-            return;
-        }
-        self.checked = Some(Instant::now());
+    pub fn check(&self) {
         let state = self.state.clone();
-        *state.lock().unwrap() = UpdateState::Checking;
         std::thread::spawn(move || {
-            *state.lock().unwrap() = match latest_release() {
-                Ok(Some(release)) => UpdateState::Available(release),
-                Ok(None) => UpdateState::UpToDate,
-                Err(error) => UpdateState::Failed(error),
-            };
+            look(&state);
         });
     }
 

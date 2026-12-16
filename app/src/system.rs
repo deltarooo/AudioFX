@@ -10,6 +10,10 @@ pub fn clock(unix: u64) -> String {
     format!("{name} {:02}:{:02}:{:02}", secs / 3600, secs % 3600 / 60, secs % 60)
 }
 
+/// Ties the window, the Start menu shortcut and notifications together. Windows only shows
+/// notifications from a desktop app whose shortcut carries this id.
+pub const APP_ID: &str = "Delta.AudioFX";
+
 /// Pixels of the icon given to the window and the tray, Windows scales it from there.
 pub const ICON_SIZE: u32 = 64;
 
@@ -23,11 +27,18 @@ mod imp {
     use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HWND};
     use windows::Win32::System::Threading::CreateMutexW;
     use windows::Win32::System::Time::{GetTimeZoneInformation, TIME_ZONE_INFORMATION};
-    use windows::Win32::UI::Shell::ShellExecuteW;
+    use std::sync::Mutex;
+    use windows::core::HSTRING;
+    use windows::Data::Xml::Dom::XmlDocument;
+    use windows::Foundation::TypedEventHandler;
+    use windows::UI::Notifications::{ToastNotification, ToastNotificationManager};
+    use windows::Win32::UI::Shell::{SetCurrentProcessExplicitAppUserModelID, ShellExecuteW};
     use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, IsIconic, IsWindowVisible, SetForegroundWindow, ShowWindow, SW_HIDE, SW_RESTORE, SW_SHOWNORMAL};
 
     const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
     static TRAY: OnceLock<usize> = OnceLock::new();
+    // the click handler only fires while the notification is still alive
+    static LAST_TOAST: Mutex<Option<ToastNotification>> = Mutex::new(None);
 
     fn window() -> Option<HWND> {
         unsafe { FindWindowW(None, w!("AudioFX")).ok() }
@@ -40,6 +51,38 @@ mod imp {
                 let _ = SetForegroundWindow(hwnd);
             }
         }
+    }
+
+    pub fn set_app_id() {
+        unsafe {
+            let _ = SetCurrentProcessExplicitAppUserModelID(&HSTRING::from(super::APP_ID));
+        }
+    }
+
+    fn escape(text: &str) -> String {
+        text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+    }
+
+    fn show_toast(title: &str, body: &str) -> windows::core::Result<()> {
+        let xml = XmlDocument::new()?;
+        xml.LoadXml(&HSTRING::from(format!(
+            "<toast><visual><binding template=\"ToastGeneric\"><text>{}</text><text>{}</text></binding></visual></toast>",
+            escape(title),
+            escape(body)
+        )))?;
+        let toast = ToastNotification::CreateToastNotification(&xml)?;
+        toast.Activated(&TypedEventHandler::new(|_, _| {
+            show_window();
+            Ok(())
+        }))?;
+        ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(super::APP_ID))?.Show(&toast)?;
+        *LAST_TOAST.lock().unwrap() = Some(toast);
+        Ok(())
+    }
+
+    /// A Windows notification. Clicking it brings the window back.
+    pub fn notify(title: &str, body: &str) {
+        let _ = show_toast(title, body);
     }
 
     /// False while the window is in the tray or minimized.
@@ -145,6 +188,8 @@ mod imp {
     pub fn window_shown() -> bool {
         true
     }
+    pub fn set_app_id() {}
+    pub fn notify(_title: &str, _body: &str) {}
     pub fn first_instance() -> bool {
         true
     }
@@ -160,7 +205,7 @@ mod imp {
     pub fn start_tray() {}
 }
 
-pub use imp::{autostart_enabled, first_instance, hide_to_tray, set_autostart, set_autostart_for, start_tray, window_shown};
+pub use imp::{autostart_enabled, first_instance, hide_to_tray, set_autostart, set_autostart_for, start_tray, notify, set_app_id, window_shown};
 use imp::offset_seconds;
 
 pub fn open_folder(path: &Path) {
