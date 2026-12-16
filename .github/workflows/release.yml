@@ -1,6 +1,7 @@
-# Pushing a tag like v0.3.0 builds AudioFX on Windows and publishes AudioFX-Setup.exe as a
-# release. The app checks that release for updates, so the tag has to match app/Cargo.toml.
-# Pushes to main build too: tags can only reuse build caches saved from main.
+# Pushing a tag like v0.3.0 builds AudioFX on Windows and Linux and publishes AudioFX-Setup.exe
+# and AudioFX-Setup-linux as a release. The app checks that release for updates, so the tag has
+# to match app/Cargo.toml. Pushes to main build too: tags can only reuse build caches saved
+# from main.
 name: Release
 
 on:
@@ -12,7 +13,7 @@ permissions:
   contents: write
 
 jobs:
-  release:
+  windows:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -34,11 +35,50 @@ jobs:
       - name: Test
         run: cargo test --release
 
-      - name: Publish
+      - name: Keep the setup file
         if: startsWith(github.ref, 'refs/tags/')
-        shell: pwsh
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: target/release/audiofx.exe
+
+  linux:
+    # the oldest supported runner, so the program runs on distros with an older glibc too
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install libpulse
+        run: sudo apt-get update && sudo apt-get install -y libpulse-dev
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Build
+        run: cargo build --release -p audiofx
+
+      - name: Test
+        run: cargo test --release
+
+      - name: Keep the setup file
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: target/release/audiofx
+
+  publish:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: [windows, linux]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+
+      - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          Copy-Item target/release/audiofx.exe AudioFX-Setup.exe
-          gh release create "${{ github.ref_name }}" AudioFX-Setup.exe --title "AudioFX ${{ github.ref_name }}" --generate-notes
+          cp windows/audiofx.exe AudioFX-Setup.exe
+          cp linux/audiofx AudioFX-Setup-linux
+          gh release create "${{ github.ref_name }}" AudioFX-Setup.exe AudioFX-Setup-linux --repo "${{ github.repository }}" --title "AudioFX ${{ github.ref_name }}" --generate-notes

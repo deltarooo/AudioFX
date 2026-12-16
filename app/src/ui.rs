@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+mod files;
 mod help;
 mod plugins;
 use help::Overlay;
@@ -34,7 +35,10 @@ const RADIUS: u8 = 12;
 const MIC_PANEL_WIDTH: f32 = 292.0;
 const OUTPUT_PANEL_WIDTH: f32 = 316.0;
 // below this the effect tiles go in two rows of three
-const SIX_TILES_WIDTH: f32 = 600.0;
+const WIDE_TILES_WIDTH: f32 = 600.0;
+const WIDE_COLUMNS: usize = 6;
+const NARROW_COLUMNS: usize = 3;
+const TILE_GAP: f32 = 8.0;
 const METER_FLOOR: f32 = -60.0;
 // the level readout shows a number down to here
 const HEARD_FLOOR: f32 = -90.0;
@@ -67,7 +71,18 @@ const BAND_COLORS: [Color32; 6] = [
     Color32::from_rgb(232, 120, 196),
 ];
 
-const CABLE_HINT: &str = "In Discord or OBS, choose \"CABLE Output\" as your microphone";
+#[cfg(windows)]
+const START_ON_LOGIN: &str = "Start with Windows";
+#[cfg(not(windows))]
+const START_ON_LOGIN: &str = "Start when I log in";
+#[cfg(windows)]
+const SPEAKERS_HINT: &str = "Everything on your PC plays on every ticked speaker. The star is the Windows default.";
+#[cfg(not(windows))]
+const SPEAKERS_HINT: &str = "Hear myself plays on every ticked speaker. The star is the default speaker.";
+
+fn virtual_mic_hint() -> String {
+    format!("In Discord or OBS, choose \"{}\" as your microphone", engine::VIRTUAL_MIC)
+}
 
 /// The effects in the order the voice goes through them.
 #[derive(Clone, Copy, PartialEq)]
@@ -75,12 +90,37 @@ enum Effect {
     Denoise,
     Gate,
     Eq,
+    Voice,
     Compressor,
     DeEsser,
+    Radio,
+    Echo,
+    Reverb,
     Limiter,
 }
 
-const EFFECTS: [Effect; 6] = [Effect::Denoise, Effect::Gate, Effect::Eq, Effect::Compressor, Effect::DeEsser, Effect::Limiter];
+/// The effects that keep a voice clear, in the order it goes through them.
+const CLEAN_UP: [Effect; 6] = [Effect::Denoise, Effect::Gate, Effect::Eq, Effect::Compressor, Effect::DeEsser, Effect::Limiter];
+/// The ones that change how the voice sounds. They run after the clean-up, before the limiter.
+const VOICE_EFFECTS: [Effect; 4] = [Effect::Voice, Effect::Radio, Effect::Echo, Effect::Reverb];
+
+/// A ready-made voice: pitch and formant in semitones, tune and metal in percent.
+struct Character {
+    name: &'static str,
+    hint: &'static str,
+    pitch: f32,
+    formant: f32,
+    tune: f32,
+    metal: f32,
+}
+
+const CHARACTERS: [Character; 5] = [
+    Character { name: "Deep", hint: "Lower and bigger", pitch: -4.0, formant: -3.0, tune: 0.0, metal: 0.0 },
+    Character { name: "Monster", hint: "Way down, a bit of grit", pitch: -9.0, formant: -5.0, tune: 0.0, metal: 15.0 },
+    Character { name: "Chipmunk", hint: "High and tiny", pitch: 7.0, formant: 5.0, tune: 0.0, metal: 0.0 },
+    Character { name: "Robot", hint: "Flat robotic notes and a metal ring", pitch: 0.0, formant: 0.0, tune: 100.0, metal: 70.0 },
+    Character { name: "AI core", hint: "Cold, auto-tuned computer voice", pitch: 2.0, formant: 2.5, tune: 100.0, metal: 35.0 },
+];
 
 impl Effect {
     fn name(self) -> &'static str {
@@ -88,8 +128,12 @@ impl Effect {
             Effect::Denoise => "Denoise",
             Effect::Gate => "Gate",
             Effect::Eq => "EQ",
+            Effect::Voice => "Voice",
             Effect::Compressor => "Compressor",
             Effect::DeEsser => "De-esser",
+            Effect::Radio => "Radio",
+            Effect::Echo => "Echo",
+            Effect::Reverb => "Reverb",
             Effect::Limiter => "Limiter",
         }
     }
@@ -99,6 +143,10 @@ impl Effect {
             Effect::Denoise => "Removes fans, hiss and keyboard noise",
             Effect::Gate => "Mutes the mic between sentences",
             Effect::Eq => "Shapes how the voice sounds",
+            Effect::Voice => "Changes pitch and character, from deep to robotic",
+            Effect::Radio => "Sounds like a walkie-talkie or an old phone",
+            Effect::Echo => "Repeats the voice after a short wait",
+            Effect::Reverb => "Puts the voice in a room or a hall",
             Effect::Compressor => "Evens out loud and quiet speech",
             Effect::DeEsser => "Tames harsh S and SH sounds",
             Effect::Limiter => "Keeps loud peaks from clipping",
@@ -110,6 +158,10 @@ impl Effect {
             Effect::Denoise => &mut p.denoise_on,
             Effect::Gate => &mut p.gate_on,
             Effect::Eq => &mut p.eq_on,
+            Effect::Voice => &mut p.voice_on,
+            Effect::Radio => &mut p.radio_on,
+            Effect::Echo => &mut p.echo_on,
+            Effect::Reverb => &mut p.reverb_on,
             Effect::Compressor => &mut p.comp_on,
             Effect::DeEsser => &mut p.deess_on,
             Effect::Limiter => &mut p.limit_on,
@@ -122,6 +174,11 @@ impl Effect {
             Effect::Denoise => format!("{:.0} %", p.denoise_strength),
             Effect::Gate => format!("{:.0} dB", p.gate_threshold),
             Effect::Eq => if p.advanced() { "Advanced" } else { "Simple" }.to_string(),
+            Effect::Voice if p.voice_tune >= 50.0 => format!("{:+.0} st tuned", p.voice_pitch),
+            Effect::Voice => format!("{:+.0} st", p.voice_pitch),
+            Effect::Radio => format!("{:.1}-{:.1} kHz", p.radio_low / 1000.0, p.radio_high / 1000.0),
+            Effect::Echo => format!("{:.0} ms", p.echo_time),
+            Effect::Reverb => format!("{:.0} % room", p.reverb_size),
             Effect::Compressor => format!("{:.1}:1", p.comp_ratio),
             Effect::DeEsser => format!("{:.1} kHz", p.deess_freq / 1000.0),
             Effect::Limiter => format!("{:.1} dB", p.limit_ceiling),
@@ -134,6 +191,10 @@ impl Effect {
             Effect::Denoise => p.denoise_strength = d.denoise_strength,
             Effect::Gate => (p.gate_threshold, p.gate_hold) = (d.gate_threshold, d.gate_hold),
             Effect::Eq => {}
+            Effect::Voice => (p.voice_pitch, p.voice_formant, p.voice_tune, p.voice_metal) = (d.voice_pitch, d.voice_formant, d.voice_tune, d.voice_metal),
+            Effect::Radio => (p.radio_low, p.radio_high, p.radio_drive) = (d.radio_low, d.radio_high, d.radio_drive),
+            Effect::Echo => (p.echo_time, p.echo_feedback, p.echo_mix) = (d.echo_time, d.echo_feedback, d.echo_mix),
+            Effect::Reverb => (p.reverb_size, p.reverb_mix) = (d.reverb_size, d.reverb_mix),
             Effect::Compressor => (p.comp_threshold, p.comp_ratio, p.comp_makeup) = (d.comp_threshold, d.comp_ratio, d.comp_makeup),
             Effect::DeEsser => (p.deess_threshold, p.deess_freq) = (d.deess_threshold, d.deess_freq),
             Effect::Limiter => p.limit_ceiling = d.limit_ceiling,
@@ -185,13 +246,15 @@ pub struct App {
     folder_pick: Option<std::sync::mpsc::Receiver<Option<std::path::PathBuf>>>,
     takes_folder_problem: String,
     plugin_search: String,
+    file_job: Option<std::sync::mpsc::Receiver<files::FileDone>>,
+    /// What the last file save or open did, and whether it went wrong.
+    file_note: (String, bool),
 }
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, shared: Arc<Shared>) -> Self {
         style(&cc.egui_ctx);
-        let size = crate::system::ICON_SIZE as usize;
-        let logo = cc.egui_ctx.load_texture("logo", egui::ColorImage::from_rgba_unmultiplied([size, size], &crate::icon::draw(size as u32)), egui::TextureOptions::LINEAR);
+        let logo = logo(&cc.egui_ctx);
         let settings = shared.settings.lock().unwrap().clone();
         let cable_found = crate::cable::installed();
         App {
@@ -205,6 +268,8 @@ impl App {
             folder_pick: None,
             takes_folder_problem: String::new(),
             plugin_search: String::new(),
+            file_job: None,
+            file_note: (String::new(), false),
             shared,
             saved: settings.clone(),
             settings,
@@ -302,6 +367,10 @@ impl App {
         if self.settings.share_button != before.share_button {
             set_share_button(self.settings.share_button);
         }
+        #[cfg(not(windows))]
+        if self.settings.main_output() != before.main_output() {
+            crate::pulse::set_default_speaker(self.settings.main_output());
+        }
         self.last_save = Instant::now();
     }
 }
@@ -316,6 +385,7 @@ impl eframe::App for App {
         let before = self.settings.clone();
         self.plugin_tick();
         self.takes_folder_picked();
+        self.file_tick(ctx);
         let panel = |x: i8, y: i8| egui::Frame::new().fill(BG).inner_margin(Margin::symmetric(x, y));
         egui::TopBottomPanel::top("header").exact_height(60.0).frame(panel(20, 0)).show(ctx, |ui| self.header(ui));
         egui::SidePanel::left("mics").exact_width(MIC_PANEL_WIDTH).resizable(false).frame(panel(16, 20)).show(ctx, |ui| {
@@ -372,7 +442,7 @@ impl App {
         };
         let mut hover = vec![status];
         hover.extend(problems);
-        hover.push(CABLE_HINT.to_string());
+        hover.push(virtual_mic_hint());
         pill(ui, &text, color).on_hover_text(hover.join("\n\n"));
     }
 
@@ -385,7 +455,8 @@ impl App {
         egui::popup_below_widget(ui, id, &response, PopupCloseBehavior::CloseOnClickOutside, |ui| {
             ui.set_min_width(280.0);
             let s = &mut self.settings;
-            menu_toggle(ui, "Start with Windows", &mut s.autostart);
+            menu_toggle(ui, START_ON_LOGIN, &mut s.autostart);
+            #[cfg(windows)]
             menu_toggle(ui, "Share apps with the mouse back button", &mut s.share_button);
             ui.add_space(4.0);
             if link(ui, "Open the takes folder", TEXT) {
@@ -612,11 +683,13 @@ impl App {
             if self.naming.is_none() && round_add_button(ui).on_hover_text("Save the current sound as a preset").clicked() {
                 start_naming = true;
             }
+            self.files_button(ui);
         });
         if start_naming {
             self.naming = Some(String::new());
         }
         self.preset_name_field(ui);
+        self.file_note(ui);
         if let Some((name, preset, factory)) = pick {
             if factory {
                 self.settings.params.apply_factory(&preset);
@@ -802,18 +875,28 @@ impl App {
     }
 
     fn effect_tiles(&mut self, ui: &mut Ui) {
+        let clean_up: Vec<Tile> = CLEAN_UP.iter().map(|&e| Tile::Effect(e)).collect();
+        self.tile_section(ui, "CLEAN UP", "keeps your voice clear, click one to adjust", &clean_up);
+        ui.add_space(10.0);
+        let plugins = self.settings.params.plugins.iter().map(|p| Tile::Plugin(p.id));
+        let voice: Vec<Tile> = VOICE_EFFECTS.iter().map(|&e| Tile::Effect(e)).chain(plugins).chain([Tile::AddPlugin]).collect();
+        self.tile_section(ui, "VOICE EFFECTS", "change how you sound, for fun or for a character", &voice);
+        if !self.plugin_host.problem.is_empty() {
+            ui.label(RichText::new(&self.plugin_host.problem).size(12.5).color(HOT));
+        }
+    }
+
+    fn tile_section(&mut self, ui: &mut Ui, title: &str, hint: &str, tiles: &[Tile]) {
         ui.horizontal(|ui| {
-            section_label(ui, "EFFECTS");
-            ui.label(RichText::new("in order, click one to adjust").size(12.0).color(DIM));
+            section_label(ui, title);
+            ui.label(RichText::new(hint).size(12.0).color(DIM));
         });
         ui.add_space(8.0);
-        let columns = if ui.available_width() >= SIX_TILES_WIDTH { 6 } else { 3 };
-        let gap = 8.0;
-        let width = (ui.available_width() - gap * (columns - 1) as f32) / columns as f32;
-        let tiles: Vec<Tile> = EFFECTS.iter().map(|&e| Tile::Effect(e)).chain(self.settings.params.plugins.iter().map(|p| Tile::Plugin(p.id))).chain([Tile::AddPlugin]).collect();
+        let columns = if ui.available_width() >= WIDE_TILES_WIDTH { WIDE_COLUMNS } else { NARROW_COLUMNS };
+        let width = (ui.available_width() - TILE_GAP * (columns - 1) as f32) / columns as f32;
         for row in tiles.chunks(columns) {
             ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = gap;
+                ui.spacing_mut().item_spacing.x = TILE_GAP;
                 for tile in row {
                     match *tile {
                         Tile::Effect(effect) => self.effect_tile(ui, effect, width),
@@ -822,10 +905,7 @@ impl App {
                     }
                 }
             });
-            ui.add_space(gap);
-        }
-        if !self.plugin_host.problem.is_empty() {
-            ui.label(RichText::new(&self.plugin_host.problem).size(12.5).color(HOT));
+            ui.add_space(TILE_GAP);
         }
     }
 
@@ -849,8 +929,13 @@ impl App {
         clip.text(rect.min + vec2(10.0, 30.0), Align2::LEFT_TOP, summary, FontId::monospace(11.5), if on { MUTED } else { FAINT });
         paint_switch(painter, switch_rect, ui.ctx().animate_bool_with_time(switch.id, on, 0.12), on);
         switch.on_hover_text(if on { "Turn off" } else { "Turn on" }).on_hover_cursor(egui::CursorIcon::PointingHand);
-        if response.on_hover_text(effect.hint()).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+        let hover = if effect == Effect::Eq { format!("{}. Right-click to save it to a file or open one.", effect.hint()) } else { effect.hint().to_string() };
+        let response = response.on_hover_text(hover).on_hover_cursor(egui::CursorIcon::PointingHand);
+        if response.clicked() {
             self.effect = effect;
+        }
+        if effect == Effect::Eq {
+            response.context_menu(|ui| self.eq_file_menu(ui));
         }
     }
 
@@ -902,6 +987,21 @@ impl App {
                 Effect::Limiter => {
                     slider(ui, "Ceiling", &mut p.limit_ceiling, -12.0..=0.0, 0.5, |v| format!("{v:.1} dB"), on);
                 }
+                Effect::Voice => voice_controls(ui, p, on),
+                Effect::Radio => {
+                    slider(ui, "Low edge", &mut p.radio_low, 150.0..=1200.0, 25.0, |v| format!("{v:.0} Hz"), on);
+                    slider(ui, "High edge", &mut p.radio_high, 1800.0..=6000.0, 100.0, |v| format!("{v:.0} Hz"), on);
+                    slider(ui, "Crunch", &mut p.radio_drive, 0.0..=100.0, 5.0, percent, on);
+                }
+                Effect::Echo => {
+                    slider(ui, "Time", &mut p.echo_time, 40.0..=800.0, 10.0, |v| format!("{v:.0} ms"), on);
+                    slider(ui, "Repeats", &mut p.echo_feedback, 0.0..=85.0, 5.0, percent, on);
+                    slider(ui, "Amount", &mut p.echo_mix, 0.0..=100.0, 5.0, percent, on);
+                }
+                Effect::Reverb => {
+                    slider(ui, "Room size", &mut p.reverb_size, 0.0..=100.0, 5.0, percent, on);
+                    slider(ui, "Amount", &mut p.reverb_mix, 0.0..=100.0, 5.0, percent, on);
+                }
             }
         });
     }
@@ -912,7 +1012,7 @@ impl App {
         card(ui, |ui| {
             ui.horizontal(|ui| {
                 dot(ui, ACCENT);
-                ui.label(RichText::new("CABLE Output").size(14.0).strong().color(TEXT)).on_hover_text(CABLE_HINT);
+                ui.label(RichText::new(engine::VIRTUAL_MIC).size(14.0).strong().color(TEXT)).on_hover_text(virtual_mic_hint());
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.label(RichText::new("Discord, OBS").size(12.0).color(MUTED));
                 });
@@ -923,6 +1023,8 @@ impl App {
         ui.add_space(18.0);
         self.hear_myself(ui);
         ui.add_space(12.0);
+        // the music channel moves apps between outputs, only the Windows side can do that
+        #[cfg(windows)]
         self.music_channel(ui);
     }
 
@@ -933,7 +1035,7 @@ impl App {
             section_label(ui, "SPEAKERS");
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.label(RichText::new(format!("{} on", self.settings.outputs.len())).size(12.0).color(MUTED))
-                    .on_hover_text("Everything on your PC plays on every ticked speaker. The star is the Windows default.");
+                    .on_hover_text(SPEAKERS_HINT);
             });
         });
         ui.add_space(6.0);
@@ -980,6 +1082,7 @@ impl App {
         });
     }
 
+    #[cfg(windows)]
     /// Apps on the list play into the music device, AudioFX plays that on the main speaker.
     fn music_channel(&mut self, ui: &mut Ui) {
         card(ui, |ui| {
@@ -1092,6 +1195,43 @@ fn short_name(name: &str) -> String {
             if inside.contains("High Definition Audio") { name[..open].trim().to_string() } else { inside.to_string() }
         }
         _ => name.to_string(),
+    }
+}
+
+fn logo(ctx: &egui::Context) -> egui::TextureHandle {
+    let size = crate::system::ICON_SIZE as usize;
+    ctx.load_texture("logo", egui::ColorImage::from_rgba_unmultiplied([size, size], &crate::icon::draw(size as u32)), egui::TextureOptions::LINEAR)
+}
+
+/// Keeps the app while its window is closed. On Linux the tray closes and reopens the window
+/// instead of hiding it.
+#[cfg(not(windows))]
+#[derive(Clone, Default)]
+pub struct Kept(std::rc::Rc<std::cell::RefCell<Option<App>>>);
+
+#[cfg(not(windows))]
+impl Kept {
+    pub fn open(self, cc: &eframe::CreationContext<'_>, shared: Arc<Shared>) -> Self {
+        let mut slot = self.0.borrow_mut();
+        match slot.as_mut() {
+            // a new window comes with a new context, it needs the look and the logo again
+            Some(app) => {
+                style(&cc.egui_ctx);
+                app.logo = logo(&cc.egui_ctx);
+            }
+            None => *slot = Some(App::new(cc, shared)),
+        }
+        drop(slot);
+        self
+    }
+}
+
+#[cfg(not(windows))]
+impl eframe::App for Kept {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        if let Some(app) = self.0.borrow_mut().as_mut() {
+            app.update(ctx, frame);
+        }
     }
 }
 
@@ -1274,7 +1414,7 @@ fn speaker_row(ui: &mut Ui, name: &str, on: bool, main: bool, connected: bool) -
     let clip = painter.with_clip_rect(rect.with_max_x(star_rect.left()));
     clip.text(rect.left_center() + vec2(40.0, 0.0), Align2::LEFT_CENTER, label, FontId::proportional(13.5), if on && connected { TEXT } else { MUTED });
     star_glyph(painter, star_rect.center(), if main { Some(STAR) } else { None });
-    let starred = star.on_hover_text(if main { "Windows default" } else { "Make this the Windows default" }).on_hover_cursor(egui::CursorIcon::PointingHand).clicked();
+    let starred = star.on_hover_text(if main { "Default speaker" } else { "Make this the default speaker" }).on_hover_cursor(egui::CursorIcon::PointingHand).clicked();
     let toggled = response.on_hover_text(name).on_hover_cursor(egui::CursorIcon::PointingHand).clicked();
     SpeakerClick { toggled, starred }
 }
@@ -1298,6 +1438,7 @@ fn star_glyph(painter: &egui::Painter, c: egui::Pos2, filled: Option<Color32>) {
     }
 }
 
+#[cfg(windows)]
 /// True when its remove cross was clicked.
 fn app_chip(ui: &mut Ui, app: &str) -> bool {
     let font = FontId::proportional(12.5);
@@ -1408,6 +1549,30 @@ fn plain_slider(ui: &mut Ui, value: &mut f32, range: RangeInclusive<f32>, step: 
         response.on_hover_cursor(egui::CursorIcon::PointingHand);
     }
     changed
+}
+
+fn percent(v: f32) -> String {
+    format!("{v:.0} %")
+}
+
+/// Ready-made characters on top, the four knobs under them.
+fn voice_controls(ui: &mut Ui, p: &mut Params, on: bool) {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+        for c in &CHARACTERS {
+            let active = p.voice_on && (p.voice_pitch, p.voice_formant, p.voice_tune, p.voice_metal) == (c.pitch, c.formant, c.tune, c.metal);
+            if chip_button(ui, c.name, active).on_hover_text(c.hint).clicked() {
+                (p.voice_pitch, p.voice_formant, p.voice_tune, p.voice_metal) = (c.pitch, c.formant, c.tune, c.metal);
+                p.voice_on = true;
+            }
+        }
+    });
+    ui.add_space(10.0);
+    let semitones = |v: f32| format!("{v:+.1} st");
+    slider(ui, "Pitch", &mut p.voice_pitch, -12.0..=12.0, 0.5, semitones, on);
+    slider(ui, "Formant", &mut p.voice_formant, -6.0..=6.0, 0.5, semitones, on);
+    slider(ui, "Tune", &mut p.voice_tune, 0.0..=100.0, 5.0, percent, on);
+    slider(ui, "Metal", &mut p.voice_metal, 0.0..=100.0, 5.0, percent, on);
 }
 
 fn slider(ui: &mut Ui, label: &str, value: &mut f32, range: RangeInclusive<f32>, step: f32, show: impl Fn(f32) -> String, enabled: bool) -> bool {

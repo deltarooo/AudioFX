@@ -1,11 +1,15 @@
-//! Updates come from the GitHub repo's latest release. Its AudioFX-Setup.exe is downloaded into
-//! the temp folder and started with --update, which swaps the program and starts it again.
+//! Updates come from the GitHub repo's latest release. Its setup file for this system is
+//! downloaded into the temp folder and started with --update, which swaps the program and
+//! starts it again.
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const REPO: &str = "deltarooo/AudioFX";
+#[cfg(windows)]
 const ASSET: &str = "AudioFX-Setup.exe";
+#[cfg(not(windows))]
+const ASSET: &str = "AudioFX-Setup-linux";
 const CHECK_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
 
 #[derive(Clone, PartialEq)]
@@ -81,8 +85,9 @@ fn sha256_of(path: &std::path::Path) -> Option<String> {
 }
 
 #[cfg(not(windows))]
-fn sha256_of(_path: &std::path::Path) -> Option<String> {
-    None
+fn sha256_of(path: &std::path::Path) -> Option<String> {
+    let out = std::process::Command::new("sha256sum").arg(path).output().ok()?;
+    String::from_utf8_lossy(&out.stdout).split_whitespace().next().map(str::to_lowercase)
 }
 
 fn fetch(release: &Release) -> Result<(), String> {
@@ -95,6 +100,11 @@ fn fetch(release: &Release) -> Result<(), String> {
     if size != release.size || !hash_ok {
         let _ = std::fs::remove_file(&path);
         return Err("The download came out damaged, try again.".into());
+    }
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
     }
     Ok(())
 }

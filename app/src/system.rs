@@ -1,4 +1,4 @@
-//! The parts that touch Windows itself: tray icon, start with Windows, single instance.
+//! The parts that touch the desktop itself: tray icon, starting on login, single instance.
 use std::path::Path;
 
 /// "Fri 12:28:06" for a unix time, in local time.
@@ -12,6 +12,7 @@ pub fn clock(unix: u64) -> String {
 
 /// Ties the window, the Start menu shortcut and notifications together. Windows only shows
 /// notifications from a desktop app whose shortcut carries this id.
+#[cfg(windows)]
 pub const APP_ID: &str = "Delta.AudioFX";
 
 /// Pixels of the icon given to the window and the tray, Windows scales it from there.
@@ -200,35 +201,12 @@ mod imp {
 }
 
 #[cfg(not(windows))]
-mod imp {
-    use std::path::Path;
-    pub fn hide_to_tray() -> bool {
-        false
-    }
-    pub fn window_shown() -> bool {
-        true
-    }
-    pub fn set_app_id() {}
-    pub fn notify(_title: &str, _body: &str) {}
-    pub fn first_instance() -> bool {
-        true
-    }
-    pub fn offset_seconds() -> i64 {
-        0
-    }
-    pub fn set_autostart(_on: bool) {}
-    pub fn set_autostart_for(_exe: &Path, _on: bool) {}
-    pub fn autostart_enabled() -> bool {
-        false
-    }
-    pub fn open(_target: &str) {}
-    pub fn pick_folder(_start: &Path) -> Option<std::path::PathBuf> {
-        None
-    }
-    pub fn start_tray() {}
-}
+#[path = "system_linux.rs"]
+mod imp;
 
 pub use imp::{autostart_enabled, first_instance, hide_to_tray, notify, pick_folder, set_app_id, set_autostart, set_autostart_for, start_tray, window_shown};
+#[cfg(not(windows))]
+pub use imp::{data_home, remove_launcher, stop_running, tray_up, wait_for_open, window_closed, window_opened, write_launcher, DESKTOP_ID};
 use imp::offset_seconds;
 
 pub fn open_folder(path: &Path) {

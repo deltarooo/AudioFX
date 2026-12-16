@@ -8,7 +8,13 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub const CABLE_PLAYBACK: &str = "CABLE Input";
+#[cfg(windows)]
 pub const CABLE_MIC: &str = "CABLE Output";
+/// The microphone other apps pick to hear the processed voice.
+#[cfg(windows)]
+pub const VIRTUAL_MIC: &str = CABLE_MIC;
+#[cfg(not(windows))]
+pub const VIRTUAL_MIC: &str = crate::pulse::MIC_DESCRIPTION;
 pub const MAX_TAKE_SECONDS: f32 = 60.0;
 
 /// What the window and the audio thread share.
@@ -64,6 +70,7 @@ impl Shared {
         *self.status.lock().unwrap() = text.into();
     }
 
+    #[cfg(windows)]
     pub fn set_speaker_status(&self, text: String) {
         *self.speaker_status.lock().unwrap() = text;
     }
@@ -148,7 +155,7 @@ pub fn read_take(file: &str) -> Vec<f32> {
 mod platform;
 
 #[cfg(not(windows))]
-#[path = "engine_fake.rs"]
+#[path = "engine_linux.rs"]
 mod platform;
 
 pub use platform::{all_outputs, inputs, outputs, play, start, stop_playback};

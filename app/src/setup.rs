@@ -10,6 +10,7 @@ pub enum CableJob {
     /// VB-Cable's setup is running, or waiting for the user to allow it.
     Installing,
     /// The setup finished but the cable doesn't show up yet, Windows needs a restart.
+    #[cfg(windows)]
     NeedsRestart,
     Done,
     Failed(String),
@@ -174,19 +175,32 @@ mod imp {
 #[cfg(not(windows))]
 mod imp {
     use super::CableJob;
+    const TIMEOUT_SECONDS: &str = "300";
+
     pub fn install(_installing: impl FnOnce()) -> Result<(), String> {
         Err("VB-Cable is Windows only".into())
     }
     pub fn wait_for_cable() -> CableJob {
         CableJob::Done
     }
-    pub fn restart_pc() {}
-    pub fn download(_url: &str, _to: &std::path::Path) -> Result<(), String> {
-        Err("Windows only".into())
+
+    fn curl(args: &[&std::ffi::OsStr]) -> Result<Vec<u8>, String> {
+        let out = std::process::Command::new("curl").args(["-fsSL", "--max-time", TIMEOUT_SECONDS]).args(args).output().map_err(|e| e.to_string())?;
+        if !out.status.success() {
+            return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+        }
+        Ok(out.stdout)
     }
-    pub fn fetch_text(_url: &str) -> Result<String, String> {
-        Err("Windows only".into())
+
+    pub fn download(url: &str, to: &std::path::Path) -> Result<(), String> {
+        curl(&["-o".as_ref(), to.as_os_str(), url.as_ref()]).map(|_| ())
+    }
+
+    pub fn fetch_text(url: &str) -> Result<String, String> {
+        curl(&[url.as_ref()]).map(|b| String::from_utf8_lossy(&b).into_owned())
     }
 }
 
-pub use imp::{download, fetch_text, restart_pc};
+pub use imp::{download, fetch_text};
+#[cfg(windows)]
+pub use imp::restart_pc;

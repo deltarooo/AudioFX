@@ -8,6 +8,10 @@ const GUIDE_WIDTH: f32 = 680.0;
 const UPDATE_WIDTH: f32 = 460.0;
 const NOTES_HEIGHT: f32 = 220.0;
 const CABLE_PAGE: &str = "https://vb-audio.com/Cable/";
+#[cfg(windows)]
+const VIRTUAL_MIC_READY: &str = "VB-Cable is installed. CABLE Output is ready to pick in your apps.";
+#[cfg(not(windows))]
+const VIRTUAL_MIC_READY: &str = "AudioFX makes its own virtual microphone, AudioFX Microphone. Nothing to install.";
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Overlay {
@@ -22,6 +26,7 @@ struct Section {
     lines: &'static [&'static str],
 }
 
+#[cfg(windows)]
 const GUIDE: [Section; 9] = [
     Section {
         title: "How it works",
@@ -85,6 +90,72 @@ const GUIDE: [Section; 9] = [
             "Cut off or choppy: the gate is set too high. Click Gate and lower the threshold until the meter stays steady while you talk.",
             "Crackling: close other programs that grab the mic for themselves, and set the mic to 48000 Hz in the Windows sound control panel.",
             "CABLE Output missing after installing VB-Cable: restart the PC once.",
+            "Echo for others: turn off Hear myself, or use headphones.",
+        ],
+    },
+    Section {
+        title: "Updates",
+        lines: &[
+            "AudioFX checks for a new version every few hours. When one is out, a pill shows up at the top. One click downloads it, a second installs it and restarts AudioFX.",
+            "Your settings, presets and recordings stay as they are.",
+        ],
+    },
+];
+
+#[cfg(not(windows))]
+const GUIDE: [Section; 8] = [
+    Section {
+        title: "How it works",
+        lines: &[
+            "Your mic goes into AudioFX, gets cleaned up, and comes out of a virtual microphone called AudioFX Microphone.",
+            "Apps never see your real mic. They listen to AudioFX Microphone, so everything you change here applies everywhere at once.",
+            "AudioFX makes the virtual microphone itself when it starts, there is nothing else to install.",
+            "Closing the window keeps AudioFX running in the tray. Quit it from the tray icon.",
+        ],
+    },
+    Section {
+        title: "Discord",
+        lines: &[
+            "User Settings, Voice & Video, Input Device: choose AudioFX Microphone.",
+            "Turn off Noise Suppression, Echo Cancellation and Automatic Gain Control there. AudioFX already does that job and doing it twice makes your voice sound hollow.",
+            "Turn off \"Automatically determine input sensitivity\" and drag the slider all the way left. The gate in AudioFX decides when you're talking.",
+        ],
+    },
+    Section {
+        title: "OBS",
+        lines: &[
+            "Settings, Audio, Mic/Auxiliary Audio: choose AudioFX Microphone. Or add an Audio Input Capture source and pick AudioFX Microphone.",
+            "Leave out OBS's own noise suppression, gate and compressor filters on that source.",
+            "Don't capture AudioFX Voice as desktop audio, or your voice ends up on the stream twice.",
+        ],
+    },
+    Section {
+        title: "Games",
+        lines: &[
+            "In the game's voice settings, choose AudioFX Microphone. Games that only use the default mic follow the tip below.",
+            "Two mics: add both on the left and make both live. A mic that's unplugged drops out on its own and comes back when it's plugged in.",
+        ],
+    },
+    Section {
+        title: "Default microphone",
+        lines: &[
+            "Make AudioFX Microphone the default input in your sound settings, or run: pactl set-default-source audiofx_mic. Every app that uses the default mic then gets your processed voice.",
+            "Never make AudioFX Voice your default speaker. Everything would play into it and you'd hear nothing.",
+        ],
+    },
+    Section {
+        title: "Speakers and hearing yourself",
+        lines: &[
+            "Hear myself plays your processed voice back on every ticked speaker. Use headphones for it, speakers would feed back into the mic.",
+            "The star makes that speaker the default.",
+        ],
+    },
+    Section {
+        title: "When something's off",
+        lines: &[
+            "Nobody hears you: check the app's microphone is AudioFX Microphone, the pill at the top says Live, and your mic is live on the left.",
+            "Cut off or choppy: the gate is set too high. Click Gate and lower the threshold until the meter stays steady while you talk.",
+            "AudioFX Microphone missing: start AudioFX, it makes the microphone again after a restart of the PC.",
             "Echo for others: turn off Hear myself, or use headphones.",
         ],
     },
@@ -186,8 +257,8 @@ impl App {
             title(ui, "Set up AudioFX", "Three steps and your voice sounds better everywhere.");
             self.cable_step(ui);
             self.mic_step(ui);
-            step(ui, 3, false, "Pick CABLE Output in your apps", |ui| {
-                note(ui, "In Discord, OBS, games or VRChat, choose CABLE Output as the microphone.");
+            step(ui, 3, false, &format!("Pick {} in your apps", engine::VIRTUAL_MIC), |ui| {
+                note(ui, &format!("In Discord, OBS, games or VRChat, choose {} as the microphone.", engine::VIRTUAL_MIC));
                 ui.add_space(4.0);
                 if link(ui, "Show me how for each app", ACCENT) {
                     self.overlay = Some(Overlay::Guide);
@@ -211,7 +282,7 @@ impl App {
     fn cable_step(&mut self, ui: &mut Ui) {
         step(ui, 1, self.cable_found, "Install the virtual microphone", |ui| {
             if self.cable_found {
-                note(ui, "VB-Cable is installed. CABLE Output is ready to pick in your apps.");
+                note(ui, VIRTUAL_MIC_READY);
                 return;
             }
             note(ui, "AudioFX sends your voice into VB-Cable, a free virtual cable. Windows asks you to allow it once.");
@@ -234,6 +305,7 @@ impl App {
                         note(ui, "Installing. Click Yes when Windows asks for permission.");
                     });
                 }
+                #[cfg(windows)]
                 CableJob::NeedsRestart => {
                     note(ui, "VB-Cable is installed, Windows needs a restart before it shows up.");
                     ui.add_space(6.0);

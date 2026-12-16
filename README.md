@@ -1,6 +1,6 @@
 # AudioFX
 
-Makes your microphone sound good everywhere on Windows. AudioFX cleans up your voice with
+Makes your microphone sound good everywhere on Windows and Linux. AudioFX cleans up your voice with
 noise removal, a gate, EQ, compression, a de-esser and a limiter, then hands it to Discord,
 OBS, games and VR apps through a virtual microphone.
 
@@ -24,6 +24,24 @@ OBS, games and VR apps through a virtual microphone.
    - **Pick CABLE Output in your apps.**
 
 The ? button in AudioFX opens the full guide at any time.
+
+## Install on Linux
+
+Works on any distro with PipeWire or PulseAudio, Omarchy included. AudioFX makes its own
+virtual microphone, called AudioFX Microphone, so there is nothing else to install.
+
+```
+curl -LO https://github.com/deltarooo/AudioFX/releases/latest/download/AudioFX-Setup-linux
+chmod +x AudioFX-Setup-linux
+./AudioFX-Setup-linux
+```
+
+It installs into `~/.local/share/AudioFX`, adds itself to your app launcher, starts when you
+log in and sits in the tray. Closing the window keeps it running, Quit is in the tray menu.
+Pick AudioFX Microphone as the mic in your apps.
+
+Not on Linux yet: the music channel, app sharing, playing on several speakers at once, and
+plugin windows. `~/.local/share/AudioFX/audiofx --uninstall` removes it again.
 
 ## Pointing your apps at it
 
@@ -71,13 +89,13 @@ until you remove it the same way.
 
 ## Building
 
-Needs Rust on Windows.
+Needs Rust, and on Linux the libpulse headers (`libpulse-dev` on Ubuntu, `libpulse` on Arch).
 
 ```
 cargo build --release -p audiofx
 ```
 
-`target/release/audiofx.exe` is both the app and its installer: renamed to anything with
+`target/release/audiofx.exe` (or `audiofx` on Linux) is both the app and its installer: renamed to anything with
 "setup" in the name, or started with `--install`, it installs itself instead of opening.
 
 ## Releasing
@@ -89,8 +107,8 @@ git tag v0.3.0
 git push origin main v0.3.0
 ```
 
-The release workflow builds the exe, runs the tests and publishes `AudioFX-Setup.exe` as
-the release. Installed copies pick it up on their next check.
+The release workflow builds on Windows and Linux, runs the tests and publishes
+`AudioFX-Setup.exe` and `AudioFX-Setup-linux` as the release. Installed copies pick it up on their next check.
 
 ## License
 

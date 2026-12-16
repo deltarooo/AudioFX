@@ -12,7 +12,10 @@ mod music;
 #[cfg(windows)]
 mod output;
 mod plugins;
+#[cfg(not(windows))]
+mod pulse;
 mod setup;
+mod sound_file;
 #[cfg(windows)]
 mod share;
 #[cfg(windows)]
@@ -70,6 +73,10 @@ fn main() {
         }
         share::set_button(settings.share_button);
     }
+    #[cfg(not(windows))]
+    if settings.outputs.is_empty() {
+        settings.outputs.extend(pulse::default_speaker());
+    }
     let shared = engine::Shared::new(settings);
     engine::start(shared.clone());
     #[cfg(windows)]
@@ -94,27 +101,64 @@ fn main() {
         return;
     }
 
-    let hidden = flag("--hidden");
-    let options = eframe::NativeOptions {
-        viewport: eframe::egui::ViewportBuilder::default()
-            .with_title("AudioFX")
-            .with_inner_size([1280.0, 840.0])
-            .with_min_inner_size([1080.0, 620.0])
-            .with_icon(std::sync::Arc::new({
-                let size = system::ICON_SIZE;
-                eframe::egui::IconData { rgba: icon::draw(size), width: size, height: size }
-            }))
-            .with_visible(!hidden),
-        ..Default::default()
-    };
-    let for_ui = shared.clone();
+    run_window(shared.clone(), flag("--hidden"));
+    shared.quit.store(true, Ordering::Relaxed);
+}
+
+fn window_options(visible: bool) -> eframe::NativeOptions {
+    let viewport = eframe::egui::ViewportBuilder::default()
+        .with_title("AudioFX")
+        .with_inner_size([1280.0, 840.0])
+        .with_min_inner_size([1080.0, 620.0])
+        .with_icon(std::sync::Arc::new({
+            let size = system::ICON_SIZE;
+            eframe::egui::IconData { rgba: icon::draw(size), width: size, height: size }
+        }))
+        .with_visible(visible);
+    #[cfg(not(windows))]
+    let viewport = viewport.with_app_id(system::DESKTOP_ID);
+    eframe::NativeOptions { viewport, ..Default::default() }
+}
+
+/// The close button hides the window into the tray, Quit lives in the tray menu.
+#[cfg(windows)]
+fn run_window(shared: std::sync::Arc<engine::Shared>, hidden: bool) {
     let _ = eframe::run_native(
         "AudioFX",
-        options,
+        window_options(!hidden),
         Box::new(move |cc| {
             system::start_tray();
-            Ok(Box::new(ui::App::new(cc, for_ui)))
+            Ok(Box::new(ui::App::new(cc, shared)))
         }),
     );
-    shared.quit.store(true, Ordering::Relaxed);
+}
+
+/// The close button closes the window and the tray opens a new one, Wayland can't hide a
+/// window. Without a tray, closing quits.
+#[cfg(not(windows))]
+fn run_window(shared: std::sync::Arc<engine::Shared>, hidden: bool) {
+    system::start_tray();
+    let app = ui::Kept::default();
+    if hidden {
+        system::wait_for_open();
+    }
+    loop {
+        let (app, shared) = (app.clone(), shared.clone());
+        let _ = eframe::run_native(
+            "AudioFX",
+            window_options(true),
+            Box::new(move |cc| {
+                system::window_opened(&cc.egui_ctx);
+                Ok(Box::new(app.open(cc, shared)))
+            }),
+        );
+        system::window_closed();
+        // winit sends a closed window's destroy on the loop's next turn, which never comes once
+        // run_native has returned. A run that stops before it draws anything gives it that turn.
+        let _ = eframe::run_native("AudioFX", window_options(false), Box::new(|_| Err("only here to finish closing".into())));
+        if !system::tray_up() {
+            return;
+        }
+        system::wait_for_open();
+    }
 }

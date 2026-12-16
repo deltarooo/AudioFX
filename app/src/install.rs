@@ -1,8 +1,8 @@
 //! Installing and removing AudioFX for the current user. No administrator rights needed:
 //! everything goes under the user's own folders and registry.
 //!
-//! The setup file is this same program under another name. Started as "AudioFX-Setup.exe"
-//! (or with --install) it copies itself into place instead of opening the window. An update is
+//! The setup file is this same program under another name. Started as "AudioFX-Setup.exe" or
+//! "AudioFX-Setup-linux" (or with --install) it copies itself into place instead of opening the window. An update is
 //! the new setup file started with --update: it swaps the program quietly and starts it again.
 
 #[cfg(windows)]
@@ -187,26 +187,86 @@ mod imp {
         }
         0
     }
-
-    pub fn is_setup_file() -> bool {
-        std::env::current_exe().ok().and_then(|p| p.file_stem().map(|s| s.to_string_lossy().to_lowercase())).map_or(false, |name| name.contains("setup"))
-    }
 }
 
 #[cfg(not(windows))]
 mod imp {
-    pub fn install(_silent: bool, _autostart: bool) -> i32 {
+    use crate::{state, system};
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::process::CommandExt;
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Stdio};
+
+    fn install_dir() -> PathBuf {
+        system::data_home().join("AudioFX")
+    }
+
+    fn program() -> PathBuf {
+        install_dir().join("audiofx")
+    }
+
+    // a running program can't be written over, but a new file can be renamed over it
+    fn copy_into_place(target: &Path) -> std::io::Result<()> {
+        std::fs::create_dir_all(install_dir())?;
+        let fresh = target.with_extension("new");
+        std::fs::copy(std::env::current_exe()?, &fresh)?;
+        std::fs::set_permissions(&fresh, std::fs::Permissions::from_mode(0o755))?;
+        std::fs::rename(&fresh, target)
+    }
+
+    /// Starts AudioFX on its own, so closing the terminal the setup ran in doesn't take it along.
+    fn start(target: &Path) {
+        let _ = Command::new(target).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).process_group(0).spawn();
+    }
+
+    /// Returns the process exit code. There are no questions here like on Windows: autostart is
+    /// on unless the install is silent, the switch in AudioFX turns it off.
+    pub fn install(silent: bool, autostart: bool) -> i32 {
+        system::stop_running();
+        let target = program();
+        if let Err(error) = copy_into_place(&target) {
+            eprintln!("Could not install into {}: {error}", install_dir().display());
+            return 3;
+        }
+        system::write_launcher(&target);
+        let autostart = autostart || !silent;
+        system::set_autostart_for(&target, autostart);
+        let mut settings = state::Settings::load();
+        settings.autostart = autostart;
+        settings.save();
+        if !silent {
+            println!("AudioFX {} is installed. It's in your app launcher and starts when you log in.", env!("CARGO_PKG_VERSION"));
+            start(&target);
+        }
         0
     }
-    pub fn uninstall(_silent: bool) -> i32 {
-        0
-    }
+
     pub fn update() -> i32 {
+        system::stop_running();
+        let target = program();
+        if let Err(error) = copy_into_place(&target) {
+            eprintln!("The update couldn't replace AudioFX: {error}");
+            return 3;
+        }
+        system::write_launcher(&target);
+        start(&target);
         0
     }
-    pub fn is_setup_file() -> bool {
-        false
+
+    pub fn uninstall(silent: bool) -> i32 {
+        system::stop_running();
+        system::remove_launcher();
+        crate::pulse::remove_mic();
+        let _ = std::fs::remove_dir_all(install_dir());
+        if !silent {
+            println!("AudioFX is removed. Your settings, presets and takes are still in {}", state::dir().display());
+        }
+        0
     }
 }
 
-pub use imp::{install, is_setup_file, uninstall, update};
+pub use imp::{install, uninstall, update};
+
+pub fn is_setup_file() -> bool {
+    std::env::current_exe().ok().and_then(|p| p.file_stem().map(|s| s.to_string_lossy().to_lowercase())).map_or(false, |name| name.contains("setup"))
+}
