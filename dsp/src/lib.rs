@@ -1,17 +1,22 @@
-//! The Mic FX effect chain: low cut, gain, denoise, gate, EQ, compressor, de-esser, limiter.
-//! Mono, 48 kHz, processed in place. Parameters use the same names as the Linux plugin's
+//! The Mic FX effect chain: low cut, gain, denoise, gate, EQ, compressor, de-esser, then the
+//! voice effects (voice changer, radio, echo, reverb) and the limiter last. Mono, 48 kHz, processed in place. Parameters use the same names as the Linux plugin's
 //! state file so presets move between the two.
 
 mod biquad;
 mod denoise;
 mod dynamics;
+mod flush;
 mod params;
+mod space;
+mod voice;
 
 pub use biquad::{Biquad, Kind};
 pub use params::{Params, PluginSlot};
 
 use denoise::Denoiser;
 use dynamics::{Compressor, Gate, Limiter};
+use space::{Echo, Radio, Reverb, REVERB_TAIL};
+use voice::Voice;
 
 pub const RATE: f32 = 48000.0;
 // how long the gate has to sit shut on a quiet mic before the chain stops running for it
@@ -29,6 +34,10 @@ pub struct Chain {
     ds_high: Biquad,
     ds_comp: Compressor,
     limiter: Limiter,
+    voice: Voice,
+    radio: Radio,
+    echo: Echo,
+    reverb: Reverb,
     /// Samples in a row that came in too quiet to open the shut gate.
     quiet: usize,
 }
@@ -48,6 +57,10 @@ impl Chain {
             ds_high: Biquad::default(),
             ds_comp: Compressor::new(0.5, 1.5, 60.0, 3.0),
             limiter: Limiter::new(0.15),
+            voice: Voice::new(),
+            radio: Radio::new(),
+            echo: Echo::new(),
+            reverb: Reverb::new(),
             quiet: 0,
         };
         chain.set(params);
@@ -73,6 +86,10 @@ impl Chain {
         self.ds_high.set(Kind::HighPass, p.deess_freq, 0.0, 0.5);
         self.ds_comp.set(p.deess_threshold.max(-30.0), if p.deess_on { 8.0 } else { 1.0 }, 0.0);
         self.limiter.set(if p.limit_on { p.limit_ceiling } else { 0.0 });
+        self.voice.set(p.voice_on, p.voice_pitch, p.voice_formant, p.voice_tune / 100.0, p.voice_metal / 100.0);
+        self.radio.set(p.radio_on, p.radio_low, p.radio_high, p.radio_drive / 100.0);
+        self.echo.set(p.echo_on, p.echo_time, p.echo_feedback / 100.0, p.echo_mix / 100.0);
+        self.reverb.set(p.reverb_on, p.reverb_size / 100.0, p.reverb_mix / 100.0);
     }
 
     pub fn params(&self) -> &Params {
@@ -81,10 +98,18 @@ impl Chain {
 
     /// Samples of delay the chain adds with the current settings.
     pub fn latency(&self) -> usize {
-        self.denoiser.latency() + self.limiter.latency()
+        self.denoiser.latency() + self.voice.latency() + self.limiter.latency()
+    }
+
+    /// Samples the chain keeps sounding after the voice stops: echoes, the room, the voice delay.
+    fn tail(&self) -> usize {
+        let reverb = if self.params.reverb_on { REVERB_TAIL } else { 0 };
+        let echo = if self.params.echo_on { self.echo.tail() } else { 0 };
+        reverb.max(echo) + self.voice.latency()
     }
 
     pub fn process(&mut self, buf: &mut [f32]) {
+        let _flush = flush::FlushToZero::on();
         if self.idle(buf) {
             buf.fill(0.0);
             return;
@@ -101,7 +126,13 @@ impl Chain {
             x = self.comp.run(x);
             let low = self.ds_low.run(x);
             let high = self.ds_high.run(x);
-            x = low - self.ds_comp.run(high);
+            *s = low - self.ds_comp.run(high);
+        }
+        self.voice.process(buf);
+        for s in buf.iter_mut() {
+            let mut x = self.radio.run(*s);
+            x = self.echo.run(x);
+            x = self.reverb.run(x);
             *s = self.limiter.run(x);
         }
     }
@@ -115,7 +146,7 @@ impl Chain {
             return false;
         }
         self.quiet = self.quiet.saturating_add(buf.len());
-        self.quiet > IDLE_AFTER
+        self.quiet > IDLE_AFTER + self.tail()
     }
 }
 

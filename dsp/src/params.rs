@@ -23,7 +23,8 @@ pub struct PluginSlot {
     pub state: String,
 }
 
-/// Everything a preset stores. Field names and defaults match the Linux plugin.
+/// Everything a preset stores. Field names and defaults match the Linux plugin, apart from the
+/// EQ shapes, the plugins and the voice, radio, echo and reverb effects, which only AudioFX has.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Params {
@@ -70,6 +71,26 @@ pub struct Params {
     pub comp_makeup: f32,
     pub limit_on: bool,
     pub limit_ceiling: f32,
+    pub voice_on: bool,
+    /// Semitones.
+    pub voice_pitch: f32,
+    /// Semitones.
+    pub voice_formant: f32,
+    /// Percent the pitch is pulled to the nearest note, 100 is the hard robotic snap.
+    pub voice_tune: f32,
+    pub voice_metal: f32,
+    pub radio_on: bool,
+    pub radio_low: f32,
+    pub radio_high: f32,
+    pub radio_drive: f32,
+    pub echo_on: bool,
+    /// ms
+    pub echo_time: f32,
+    pub echo_feedback: f32,
+    pub echo_mix: f32,
+    pub reverb_on: bool,
+    pub reverb_size: f32,
+    pub reverb_mix: f32,
     pub plugins: Vec<PluginSlot>,
 }
 
@@ -117,6 +138,22 @@ impl Default for Params {
             comp_makeup: 0.0,
             limit_on: true,
             limit_ceiling: -1.0,
+            voice_on: false,
+            voice_pitch: 0.0,
+            voice_formant: 0.0,
+            voice_tune: 0.0,
+            voice_metal: 0.0,
+            radio_on: false,
+            radio_low: 400.0,
+            radio_high: 3200.0,
+            radio_drive: 40.0,
+            echo_on: false,
+            echo_time: 280.0,
+            echo_feedback: 35.0,
+            echo_mix: 30.0,
+            reverb_on: false,
+            reverb_size: 50.0,
+            reverb_mix: 25.0,
             plugins: Vec::new(),
         }
     }
@@ -130,15 +167,7 @@ impl Params {
     /// The six EQ bands as (kind, freq, gain dB, q), whichever mode is active.
     pub fn bands(&self) -> [(Kind, f32, f32, f32); 6] {
         if self.advanced() {
-            let s = self.eq_shapes;
-            [
-                (s[0], self.eq_hp_f, self.eq_hp_g, self.eq_hp_q),
-                (s[1], self.eq_ls_f, self.eq_ls_g, self.eq_ls_q),
-                (s[2], self.eq_p1_f, self.eq_p1_g, self.eq_p1_q),
-                (s[3], self.eq_p2_f, self.eq_p2_g, self.eq_p2_q),
-                (s[4], self.eq_p3_f, self.eq_p3_g, self.eq_p3_q),
-                (s[5], self.eq_hs_f, self.eq_hs_g, self.eq_hs_q),
-            ]
+            self.advanced_bands()
         } else {
             [
                 (Kind::HighPass, self.eq_lowcut, 0.0, 0.707),
@@ -149,6 +178,19 @@ impl Params {
                 (Kind::HighShelf, 9000.0, self.eq_air, 0.707),
             ]
         }
+    }
+
+    /// The six advanced bands, also while the simple EQ is showing.
+    fn advanced_bands(&self) -> [(Kind, f32, f32, f32); 6] {
+        let s = self.eq_shapes;
+        [
+            (s[0], self.eq_hp_f, self.eq_hp_g, self.eq_hp_q),
+            (s[1], self.eq_ls_f, self.eq_ls_g, self.eq_ls_q),
+            (s[2], self.eq_p1_f, self.eq_p1_g, self.eq_p1_q),
+            (s[3], self.eq_p2_f, self.eq_p2_g, self.eq_p2_q),
+            (s[4], self.eq_p3_f, self.eq_p3_g, self.eq_p3_q),
+            (s[5], self.eq_hs_f, self.eq_hs_g, self.eq_hs_q),
+        ]
     }
 
     /// Writes back one advanced band's frequency, gain and Q.
@@ -221,6 +263,21 @@ impl Params {
         let mut tone = self.clone();
         tone.keep_mic_of(&Params::default());
         tone
+    }
+
+    /// Takes over the EQ and nothing else, for EQ files.
+    pub fn apply_eq(&mut self, other: &Params) {
+        self.eq_on = other.eq_on;
+        self.eq_mode = other.eq_mode.clone();
+        self.eq_shapes = other.eq_shapes;
+        self.eq_lowcut = other.eq_lowcut;
+        self.eq_body = other.eq_body;
+        self.eq_mud = other.eq_mud;
+        self.eq_presence = other.eq_presence;
+        self.eq_air = other.eq_air;
+        for (band, (_, freq, gain, q)) in other.advanced_bands().into_iter().enumerate() {
+            self.set_band(band, freq, gain, q);
+        }
     }
 
     /// Takes over only what a factory preset defines.

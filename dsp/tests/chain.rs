@@ -187,3 +187,92 @@ fn presets_without_plugins_leave_the_plugins_in_place() {
     assert_eq!(p.comp_ratio, 6.0);
     assert!(p.same_tone(&old_preset));
 }
+
+// a buzzy tone with harmonics, closer to a voice than a sine
+fn buzz(freq: f32, seconds: f32) -> Vec<f32> {
+    (0..(SR * seconds) as usize).map(|i| (1..12).map(|h| (2.0 * std::f32::consts::PI * freq * h as f32 * i as f32 / SR).sin() / h as f32).sum::<f32>() * 0.2).collect()
+}
+
+// the strongest repeat in the signal, as a frequency
+fn pitch_of(x: &[f32]) -> f32 {
+    let x = &x[..4800];
+    let score = |lag: usize| x.iter().zip(&x[lag..]).map(|(a, b)| a * b).sum::<f32>() / (x.len() - lag) as f32;
+    let mut lag = (50..700).max_by(|&a, &b| score(a).total_cmp(&score(b))).unwrap();
+    // a tone repeats just as well at twice its period, then the half is the real one
+    let half = (lag / 2 - 2..=lag / 2 + 2).max_by(|&a, &b| score(a).total_cmp(&score(b))).unwrap();
+    if half >= 50 && score(half) >= score(lag) * 0.97 {
+        lag = half;
+    }
+    SR / lag as f32
+}
+
+fn voice(pitch: f32, formant: f32, tune: f32) -> Params {
+    Params { voice_on: true, voice_pitch: pitch, voice_formant: formant, voice_tune: tune, ..bypass() }
+}
+
+#[test]
+fn the_voice_moves_by_the_pitch_it_is_given() {
+    for (shift, want) in [(12.0, 400.0), (-12.0, 100.0), (7.0, 299.7), (-4.0, 158.7), (-9.0, 118.9), (0.0, 200.0)] {
+        let out = run(&voice(shift, 0.0, 0.0), buzz(200.0, 1.5));
+        let got = pitch_of(tail(&out));
+        assert!((got / want - 1.0).abs() < 0.03, "{shift} semitones: wanted {want} Hz, got {got}");
+    }
+}
+
+#[test]
+fn formants_move_without_moving_the_pitch() {
+    for formant in [-6.0, 6.0] {
+        let out = run(&voice(0.0, formant, 0.0), buzz(200.0, 1.5));
+        let got = pitch_of(tail(&out));
+        assert!((got / 200.0 - 1.0).abs() < 0.03, "formant {formant}: pitch went to {got}");
+    }
+}
+
+#[test]
+fn full_tune_lands_on_the_nearest_note() {
+    // 212 Hz sits between G#3 (207.65) and A3 (220), closer to G#
+    let out = run(&voice(0.0, 0.0, 100.0), buzz(212.0, 1.5));
+    let got = pitch_of(tail(&out));
+    assert!((got / 207.65 - 1.0).abs() < 0.015, "got {got}");
+}
+
+#[test]
+fn the_voice_changer_keeps_the_level() {
+    let out = run(&voice(5.0, 2.0, 0.0), buzz(180.0, 1.5));
+    let level = |x: &[f32]| (x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32).sqrt();
+    let ratio = level(tail(&out)) / level(tail(&buzz(180.0, 1.5)));
+    assert!((0.6..1.5).contains(&ratio), "level changed by {ratio}");
+}
+
+#[test]
+fn echo_repeats_after_its_time() {
+    let mut click = vec![0.0; 48000];
+    click[100] = 1.0;
+    let p = Params { echo_on: true, echo_time: 250.0, echo_feedback: 0.0, echo_mix: 50.0, ..bypass() };
+    let out = run(&p, click);
+    // the limiter's look-ahead moves both by the same amount
+    let loudest = |from: usize| (from..from + 12000).max_by(|&a, &b| out[a].abs().total_cmp(&out[b].abs())).unwrap();
+    let (first, repeat) = (loudest(0), loudest(6000));
+    assert_eq!(repeat - first, 12000);
+    assert!((out[repeat] / out[first] - 0.5).abs() < 0.05, "repeat at {}", out[repeat] / out[first]);
+}
+
+#[test]
+fn reverb_rings_and_dies_away() {
+    let mut x = buzz(200.0, 0.3);
+    x.resize(48000 * 5, 0.0);
+    let p = Params { reverb_on: true, reverb_size: 100.0, reverb_mix: 50.0, ..bypass() };
+    let out = run(&p, x);
+    let rms = |x: &[f32]| (x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32).sqrt();
+    assert!(rms(&out[16000..20000]) > 0.001, "no room after the voice stopped");
+    assert!(rms(&out[out.len() - 4800..]) < rms(&out[16000..20000]) * 0.05, "the room doesn't die away");
+}
+
+#[test]
+fn radio_cuts_lows_and_highs() {
+    let p = Params { radio_on: true, radio_drive: 0.0, ..bypass() };
+    for freq in [80.0, 10000.0] {
+        let out = run(&p, sine(freq, -20.0, 1.0));
+        assert!(sine_db(tail(&out)) < -32.0, "{freq} Hz came through at {}", sine_db(tail(&out)));
+    }
+}
