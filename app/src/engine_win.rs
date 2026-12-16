@@ -25,6 +25,11 @@ const CUSHION: usize = RATE / 100;
 // and past this much more the oldest part is dropped, so its delay can't grow
 const SLACK: usize = RATE / 50;
 
+/// Puts the device's name in front of an error, so the window says which one failed.
+fn named<T, E: std::fmt::Display>(device: &str, result: Result<T, E>) -> Res<T> {
+    result.map_err(|error| format!("{device}: {error}").into())
+}
+
 fn format() -> WaveFormat {
     WaveFormat::new(32, 32, &SampleType::Float, RATE, CH, None)
 }
@@ -126,9 +131,9 @@ impl Mic {
         if !loopback && label.contains(CABLE_MIC) {
             return Ok(None);
         }
-        let mut client = device.get_iaudioclient()?;
-        let (_, min) = client.get_device_period()?;
-        client.initialize_client(&format(), &Direction::Capture, &StreamMode::EventsShared { autoconvert: true, buffer_duration_hns: min })?;
+        let mut client = named(&label, device.get_iaudioclient())?;
+        let (_, min) = named(&label, client.get_device_period())?;
+        named(&label, client.initialize_client(&format(), &Direction::Capture, &StreamMode::EventsShared { autoconvert: true, buffer_duration_hns: min }))?;
         let event = client.set_get_eventhandle()?;
         let capture = client.get_audiocaptureclient()?;
         Ok(Some(OpenMic { mic: Mic::Wasapi { client, event, capture, bytes: VecDeque::new() }, label }))
@@ -193,7 +198,8 @@ fn output_id(name: &str) -> Res<String> {
 /// unplugged speaker is left out rather than swapped for the default, which would play it twice.
 fn open_monitors(settings: &Settings) -> Res<Vec<Output>> {
     if settings.outputs.is_empty() {
-        return Ok(vec![Output::open_fast(&get_default_device(&Direction::Render)?.get_id()?, RATE)?]);
+        let device = get_default_device(&Direction::Render)?;
+        return Ok(vec![named(&device.get_friendlyname()?, Output::open_fast(&device.get_id()?, RATE))?]);
     }
     let all = DeviceCollection::new(&Direction::Render)?;
     let mut monitors = Vec::new();
@@ -201,7 +207,7 @@ fn open_monitors(settings: &Settings) -> Res<Vec<Output>> {
         let device = device?;
         let name = device.get_friendlyname()?;
         if settings.outputs.iter().any(|o| *o == name) {
-            monitors.push(Output::open_fast(&device.get_id()?, RATE)?);
+            monitors.push(named(&name, Output::open_fast(&device.get_id()?, RATE))?);
         }
     }
     Ok(monitors)
@@ -283,7 +289,7 @@ fn session(shared: &Arc<Shared>) -> Res<()> {
         return Ok(());
     }
 
-    let mut cable = Output::open_steady(&output_id(CABLE_PLAYBACK)?, RATE)?;
+    let mut cable = named("VB-Cable", Output::open_steady(&output_id(CABLE_PLAYBACK)?, RATE))?;
     let mut monitors = if settings.monitor { open_monitors(&settings)? } else { Vec::new() };
     let mut monitor_volume = db(settings.monitor_volume);
 

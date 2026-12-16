@@ -40,7 +40,12 @@ impl Output {
         Self::open(device_id, rate, true)
     }
 
+    // some drivers turn down the shortest period, the steady way then still works
     fn open(device_id: &str, rate: usize, fast: bool) -> Result<Self> {
+        Self::try_open(device_id, rate, fast).or_else(|error| if fast { Self::try_open(device_id, rate, false) } else { Err(error) })
+    }
+
+    fn try_open(device_id: &str, rate: usize, fast: bool) -> Result<Self> {
         unsafe {
             let all: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
             let client: IAudioClient3 = all.GetDevice(&HSTRING::from(device_id))?.Activate(CLSCTX_ALL, None)?;

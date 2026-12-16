@@ -19,9 +19,9 @@ use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindow, GetWindowT
 const CHECK: Duration = Duration::from_secs(2);
 
 // the per-app output behind "App volume and device preferences" in Windows' settings. not public
-// either; this is the interface from Windows 10 21H2 on
+// either; Windows 10 21H2 on uses the first id, 1903 to 21H1 the second, same methods
 const POLICY_CLASS: &str = "Windows.Media.Internal.AudioPolicyConfig";
-const IAUDIO_POLICY_CONFIG_FACTORY: GUID = GUID::from_u128(0xab3d4648_e242_459f_b02f_541c70306324);
+const IAUDIO_POLICY_CONFIG_FACTORY: [GUID; 2] = [GUID::from_u128(0xab3d4648_e242_459f_b02f_541c70306324), GUID::from_u128(0x2a59116d_6c4f_45e0_a74f_707e3fef9258)];
 // IInspectable's six, then nineteen this doesn't use
 const SET_APP_OUTPUT: usize = 25;
 const GET_APP_OUTPUT: usize = 26;
@@ -46,14 +46,27 @@ fn set_problem(text: String) {
     *PROBLEM.lock().unwrap() = text;
 }
 
+/// Clears the problem only if it came from the same part, the player thread reports its own.
+fn clear_problem(prefix: &str) {
+    let mut problem = PROBLEM.lock().unwrap();
+    if problem.starts_with(prefix) {
+        problem.clear();
+    }
+}
+
 struct AppOutputs(*mut c_void);
 
 impl AppOutputs {
     fn open() -> Res<Self> {
-        let factory: IInspectable = unsafe { RoGetActivationFactory(&HSTRING::from(POLICY_CLASS))? };
-        let mut raw = std::ptr::null_mut();
-        unsafe { factory.query(&IAUDIO_POLICY_CONFIG_FACTORY, &mut raw).ok()? };
-        Ok(AppOutputs(raw))
+        let unsupported = || "this version of Windows can't send single apps to another output";
+        let factory: IInspectable = unsafe { RoGetActivationFactory(&HSTRING::from(POLICY_CLASS)) }.map_err(|_| unsupported())?;
+        for iid in &IAUDIO_POLICY_CONFIG_FACTORY {
+            let mut raw = std::ptr::null_mut();
+            if unsafe { factory.query(iid, &mut raw) }.is_ok() {
+                return Ok(AppOutputs(raw));
+            }
+        }
+        Err(unsupported().into())
     }
 
     fn method(&self, slot: usize) -> usize {
@@ -156,6 +169,10 @@ impl Router {
         let id = if device.is_empty() { None } else { Some(device_id(device)?) };
         self.used.extend(id.clone());
         let wanted: HashSet<String> = apps.iter().map(|a| a.to_lowercase()).collect();
+        // nothing to send and nothing to bring back
+        if wanted.is_empty() && self.used.is_empty() {
+            return Ok(());
+        }
         let running = processes();
         let alive: HashSet<u32> = running.iter().map(|(pid, _)| *pid).collect();
         self.seen.retain(|pid| alive.contains(pid));
@@ -199,7 +216,7 @@ fn play(shared: Arc<Shared>) {
             set_problem(format!("Music channel stopped: {error}"));
             std::thread::sleep(Duration::from_secs(2));
         } else {
-            set_problem(String::new());
+            clear_problem("Music channel stopped: ");
         }
     }
 }
@@ -215,8 +232,9 @@ pub fn start(shared: Arc<Shared>) {
                 let s = shared.settings.lock().unwrap();
                 (s.music_apps.clone(), s.music_device.clone())
             };
-            if let Err(error) = router.check(&apps, &device) {
-                set_problem(format!("Music apps: {error}"));
+            match router.check(&apps, &device) {
+                Ok(()) => clear_problem("Music apps: "),
+                Err(error) => set_problem(format!("Music apps: {error}")),
             }
             std::thread::sleep(CHECK);
         }
