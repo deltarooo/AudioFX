@@ -1250,10 +1250,10 @@ fn card<R>(ui: &mut Ui, content: impl FnOnce(&mut Ui) -> R) -> R {
 }
 
 fn link(ui: &mut Ui, text: &str, hover: Color32) -> bool {
-    let response = ui.add(egui::Label::new(RichText::new(text).size(12.5).color(MUTED)).sense(Sense::click()));
-    if response.hovered() {
-        ui.painter().text(response.rect.left_center(), Align2::LEFT_CENTER, text, FontId::proportional(13.5), hover);
-    }
+    let galley = ui.painter().layout_no_wrap(text.to_string(), FontId::proportional(12.5), MUTED);
+    let (rect, response) = ui.allocate_exact_size(galley.size(), Sense::click());
+    let color = if response.hovered() { hover } else { MUTED };
+    ui.painter().galley_with_override_text_color(rect.min, galley, color);
     response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
 }
 
