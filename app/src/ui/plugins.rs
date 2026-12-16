@@ -9,8 +9,13 @@ pub enum Tile {
 }
 
 const TILE_HEIGHT: f32 = 80.0;
-const PICKER_WIDTH: f32 = 300.0;
-const PICKER_HEIGHT: f32 = 320.0;
+const PICKER_WIDTH: f32 = 640.0;
+const PICKER_COLUMNS: usize = 3;
+const CARD_HEIGHT: f32 = 52.0;
+const CARD_GAP: f32 = 8.0;
+// the list takes this much of the window's height, so the window fits with its title and buttons
+const LIST_SHARE: f32 = 0.55;
+const LIST_MIN_HEIGHT: f32 = 160.0;
 
 impl App {
     /// Loads and drops plugins to match the live mics, plus the mic being edited so its plugin
@@ -76,37 +81,83 @@ impl App {
         let color = if response.hovered() { TEXT } else { MUTED };
         dashed_rect(ui.painter(), rect, if response.hovered() { MUTED } else { FAINT });
         ui.painter().text(rect.center(), Align2::CENTER_CENTER, "+ Plugin", FontId::proportional(13.0), color);
-        let response = response.on_hover_text("Add a VST3 plugin after the built-in effects").on_hover_cursor(egui::CursorIcon::PointingHand);
-        let id = ui.make_persistent_id("add_plugin");
-        if response.clicked() {
+        if response.on_hover_text("Add a VST3 plugin after the built-in effects").on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
             self.plugin_host.rescan();
-            ui.memory_mut(|m| m.toggle_popup(id));
-        }
-        let mut picked = None;
-        egui::popup_below_widget(ui, id, &response, PopupCloseBehavior::CloseOnClickOutside, |ui| {
-            ui.set_min_width(PICKER_WIDTH);
-            let available = self.plugin_host.available();
-            if available.is_empty() {
-                ui.label(RichText::new("No VST3 plugins found. Install them into C:\\Program Files\\Common Files\\VST3.").size(12.5).color(MUTED));
-                return;
-            }
-            egui::ScrollArea::vertical().max_height(PICKER_HEIGHT).show(ui, |ui| {
-                for plugin in available {
-                    if ui.selectable_label(false, &plugin.name).clicked() {
-                        picked = Some(plugin.path);
-                        ui.memory_mut(|m| m.close_popup());
-                    }
-                }
-            });
-        });
-        if let Some(path) = picked {
-            let next = self.settings.params.plugins.iter().map(|s| s.id + 1).max().unwrap_or(1);
-            let mic = self.settings.input.clone();
-            if let Some(slot) = self.plugin_host.add(&self.shared.rack, &mic, &path, next) {
-                let name = slot.name.clone();
-                self.settings.params.plugins.push(slot);
-                self.plugin_host.open_editor(&self.shared.rack, &(mic, next), &name);
-            }
+            self.plugin_search.clear();
+            self.overlay = Some(Overlay::Plugins);
         }
     }
+
+    /// The window that lists every VST3 on the PC. True when it should close.
+    pub(super) fn plugin_picker(&mut self, ctx: &egui::Context) -> bool {
+        let list_height = (ctx.screen_rect().height() * LIST_SHARE).max(LIST_MIN_HEIGHT);
+        let mut picked = None;
+        let mut cancelled = false;
+        let close = super::help::modal(ctx, "plugins", PICKER_WIDTH, |ui| {
+            super::help::title(ui, "Add a plugin", "VST3 plugins on this PC. They run after the built-in effects.");
+            let available = self.plugin_host.available();
+            if available.is_empty() {
+                ui.label(RichText::new("No VST3 plugins found. Install them into C:\\Program Files\\Common Files\\VST3, then look again.").size(13.0).color(MUTED));
+            } else {
+                ui.add(egui::TextEdit::singleline(&mut self.plugin_search).hint_text("Search").margin(Margin::symmetric(10, 8)).desired_width(f32::INFINITY));
+                ui.add_space(12.0);
+                let search = self.plugin_search.to_lowercase();
+                let shown: Vec<&crate::plugins::Available> = available.iter().filter(|p| p.name.to_lowercase().contains(&search)).collect();
+                egui::ScrollArea::vertical().max_height(list_height).auto_shrink([false, true]).show(ui, |ui| {
+                    picked = plugin_grid(ui, &shown);
+                });
+                if shown.is_empty() {
+                    ui.label(RichText::new("Nothing matches.").size(13.0).color(MUTED));
+                }
+            }
+            ui.add_space(14.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(format!("{} found", available.len())).size(12.5).color(FAINT));
+                ui.add_space(10.0);
+                if link(ui, "Look again", TEXT) {
+                    self.plugin_host.rescan();
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    cancelled = link(ui, "Cancel", TEXT);
+                });
+            });
+        });
+        if let Some(path) = &picked {
+            self.add_plugin(path);
+        }
+        close || cancelled || picked.is_some()
+    }
+
+    fn add_plugin(&mut self, path: &std::path::PathBuf) {
+        let next = self.settings.params.plugins.iter().map(|s| s.id + 1).max().unwrap_or(1);
+        let mic = self.settings.input.clone();
+        if let Some(slot) = self.plugin_host.add(&self.shared.rack, &mic, path, next) {
+            let name = slot.name.clone();
+            self.settings.params.plugins.push(slot);
+            self.plugin_host.open_editor(&self.shared.rack, &(mic, next), &name);
+        }
+    }
+}
+
+/// The plugins as cards, a few to a row. Gives back the one that was clicked.
+fn plugin_grid(ui: &mut Ui, plugins: &[&crate::plugins::Available]) -> Option<std::path::PathBuf> {
+    let width = (ui.available_width() - CARD_GAP * (PICKER_COLUMNS - 1) as f32) / PICKER_COLUMNS as f32;
+    let mut picked = None;
+    for row in plugins.chunks(PICKER_COLUMNS) {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = CARD_GAP;
+            for plugin in row {
+                let (rect, response) = ui.allocate_exact_size(vec2(width, CARD_HEIGHT), Sense::click());
+                let hovered = response.hovered();
+                ui.painter().rect(rect, CornerRadius::same(RADIUS), if hovered { CARD_HOVER } else { BG }, Stroke::new(1.0f32, if hovered { ACCENT } else { LINE }), StrokeKind::Inside);
+                let galley = ui.painter().layout(plugin.name.clone(), FontId::proportional(13.0), TEXT, width - 24.0);
+                ui.painter().with_clip_rect(rect.shrink(4.0)).galley(rect.left_center() + vec2(12.0, -galley.size().y / 2.0), galley, TEXT);
+                if response.on_hover_text(plugin.path.display().to_string()).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    picked = Some(plugin.path.clone());
+                }
+            }
+        });
+        ui.add_space(CARD_GAP);
+    }
+    picked
 }

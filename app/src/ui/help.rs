@@ -14,6 +14,7 @@ pub enum Overlay {
     Setup,
     Guide,
     Update,
+    Plugins,
 }
 
 struct Section {
@@ -116,7 +117,7 @@ fn open_page(url: &str) {
     crate::system::open_url(url);
 }
 
-fn modal(ctx: &egui::Context, id: &str, width: f32, content: impl FnOnce(&mut Ui)) -> bool {
+pub(super) fn modal(ctx: &egui::Context, id: &str, width: f32, content: impl FnOnce(&mut Ui)) -> bool {
     let frame = egui::Frame::new().fill(CARD).stroke(Stroke::new(1.0f32, LINE)).corner_radius(CornerRadius::same(16)).inner_margin(Margin::same(24));
     let response = egui::Modal::new(egui::Id::new(id)).frame(frame).backdrop_color(Color32::from_black_alpha(170)).show(ctx, |ui| {
         ui.set_width(width);
@@ -125,7 +126,7 @@ fn modal(ctx: &egui::Context, id: &str, width: f32, content: impl FnOnce(&mut Ui
     response.should_close()
 }
 
-fn title(ui: &mut Ui, text: &str, sub: &str) {
+pub(super) fn title(ui: &mut Ui, text: &str, sub: &str) {
     ui.label(RichText::new(text).size(20.0).strong().color(TEXT));
     if !sub.is_empty() {
         ui.add_space(2.0);
@@ -168,6 +169,7 @@ impl App {
             Some(Overlay::Setup) => self.setup_screen(ctx),
             Some(Overlay::Guide) => modal(ctx, "guide", GUIDE_WIDTH, |ui| self.guide(ui)),
             Some(Overlay::Update) => modal(ctx, "update", UPDATE_WIDTH, |ui| self.update_screen(ui)),
+            Some(Overlay::Plugins) => self.plugin_picker(ctx),
             None => false,
         };
         if close {

@@ -184,6 +184,7 @@ pub struct App {
     /// The folder picker for takes, while it is open.
     folder_pick: Option<std::sync::mpsc::Receiver<Option<std::path::PathBuf>>>,
     takes_folder_problem: String,
+    plugin_search: String,
 }
 
 impl App {
@@ -203,6 +204,7 @@ impl App {
             plugins_synced: false,
             folder_pick: None,
             takes_folder_problem: String::new(),
+            plugin_search: String::new(),
             shared,
             saved: settings.clone(),
             settings,
