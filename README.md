@@ -1,63 +1,90 @@
-# Mic FX for Windows
+# AudioFX
 
-Runs a microphone through a denoiser, gate, EQ, compressor, de-esser and limiter and sends
-the result to a virtual microphone that Discord, OBS and other apps can pick. The Windows
-counterpart of the Omarchy plugin `omarchy-micfx`: same sections, same signal order, and
-settings and presets saved under the same names so a preset file works on both.
+Makes your microphone sound good everywhere on Windows. AudioFX cleans up your voice with
+noise removal, a gate, EQ, compression, a de-esser and a limiter, then hands it to Discord,
+OBS, games and VR apps through a virtual microphone.
 
-## For users
+- Several mics at once, mixed together. Handy when you go in and out of VR: the desk mic and
+  the headset mic can both be live, and an unplugged one just drops out.
+- Several speakers at once. Tick your desk speakers and your VR headset and both play.
+- Presets per mic, a test recorder, hear yourself, an app music channel for streaming, and
+  sharing an app's sound with the people you're talking to.
 
-1. Install [VB-Cable](https://vb-audio.com/Cable/) (free) and restart.
-2. Run `MicFX-Setup.exe`. It installs for your Windows account only, no admin rights.
-   Windows will warn that the file is not signed: "More info", then "Run anyway".
-3. In Discord, OBS and so on, choose "CABLE Output" as the microphone.
+## Install
 
-Mic FX refuses to install or start without VB-Cable and shows where to get it.
-Closing the window sends it to the tray, Quit is in the tray menu.
-Uninstall from Windows' installed apps list.
+1. Download `AudioFX-Setup.exe` from the [latest release](https://github.com/deltarooo/AudioFX/releases/latest).
+2. Run it. Windows warns that the file isn't signed: click "More info", then "Run anyway".
+   AudioFX installs for your Windows account only and needs no admin rights.
+3. AudioFX opens its setup:
+   - **Install the virtual microphone.** One click downloads VB-Cable, a free driver from
+     [vb-audio.com](https://vb-audio.com/Cable/), and runs its installer. Windows asks for
+     permission once. If CABLE Output doesn't show up afterwards, restart the PC.
+   - **Choose your mic.**
+   - **Pick CABLE Output in your apps.**
+
+The ? button in AudioFX opens the full guide at any time.
+
+## Pointing your apps at it
+
+| App | Where | Choose |
+| --- | --- | --- |
+| Discord | User Settings, Voice & Video, Input Device | CABLE Output |
+| OBS | Settings, Audio, Mic/Auxiliary Audio | CABLE Output |
+| VRChat | Settings, Audio, Microphone | CABLE Output |
+| SteamVR | Settings, Audio, microphone device | CABLE Output |
+| Windows | Settings, System, Sound, Input | CABLE Output |
+
+In Discord, turn off Noise Suppression, Echo Cancellation, Automatic Gain Control and
+automatic input sensitivity. AudioFX already does that work, and doing it twice makes a
+voice sound hollow. Leave OBS's own noise filters off the CABLE Output source too.
+
+Never make CABLE Input your default speaker, or everything plays into the cable and you
+hear nothing.
+
+## Troubleshooting
+
+- **Nobody hears me.** The app's microphone has to be CABLE Output, the pill at the top of
+  AudioFX has to say Live, and your mic has to be live on the left.
+- **My voice cuts in and out.** The gate is too high. Click Gate and lower the threshold.
+- **Crackling.** Close programs that take the mic for themselves, and set the mic to
+  48000 Hz in the Windows sound control panel.
+- **Others hear an echo.** Turn off Hear myself, or use headphones.
+
+## Updates
+
+AudioFX checks this repo's releases every few hours. When a new version is out, a pill
+appears at the top: one click downloads it, a second installs it and restarts AudioFX.
+Settings, presets and recordings stay.
+
+## Uninstall
+
+Windows Settings, Apps, Installed apps, AudioFX. VB-Cable is a separate program and stays
+until you remove it the same way.
 
 ## Building
 
-Built on Linux, no Windows toolchain needed on the target machine:
+Needs Rust on Windows.
 
-```bash
-cargo xwin build --release --target x86_64-pc-windows-msvc -p micfx
-cp target/x86_64-pc-windows-msvc/release/micfx.exe dist/MicFX-Setup.exe
+```
+cargo build --release -p audiofx
 ```
 
-The setup file is the app itself under another name. Started as anything with "setup" in
-the file name (or with `--install`) it copies itself to
-`%LOCALAPPDATA%\Programs\Mic FX\MicFX.exe` instead of opening the window.
+`target/release/audiofx.exe` is both the app and its installer: renamed to anything with
+"setup" in the name, or started with `--install`, it installs itself instead of opening.
 
-## Layout
+## Releasing
 
-- `dsp` is the effect chain in plain Rust, no Windows in it. `cargo test -p micfx_dsp --release`
-  runs it against numbers measured on the Linux chain.
-- `app` is the program: `engine_win.rs` (WASAPI), `ui.rs` (egui), `system.rs` (tray, start
-  with Windows, single instance), `install.rs`, `cable.rs` (VB-Cable check).
-  On Linux it builds with a fake engine, so the window can be worked on there:
-  `cargo run -p micfx`.
-- `probe` and `step2` are the measuring tools used to find the delays below.
-- `scripts` are the PowerShell helpers used to test on a remote Windows PC over ssh.
+Bump `version` in `app/Cargo.toml`, commit, then tag and push:
 
-## Flags
+```
+git tag v0.3.0
+git push origin main v0.3.0
+```
 
-- `--check` prints whether VB-Cable is there
-- `--pretend-no-cable` to see the install prompt
-- `--input "loopback:<output name>"` processes what an output plays, for testing without a microphone
-- `--headless <seconds>` runs without a window and prints levels
-- `--hidden` starts in the tray
-- `--install`, `--uninstall`, each with `--silent`; `--install --silent --autostart`
+The release workflow builds the exe, runs the tests and publishes `AudioFX-Setup.exe` as
+the release. Installed copies pick it up on their next check.
 
-## Notes
+## License
 
-- Signal path: low cut, input gain, denoise, gate, EQ, compressor, de-esser, limiter.
-- VB-Cable adds about 80 ms on its own. That only affects what others hear. "Hear myself"
-  goes straight to the headphones and stays at roughly 7 to 15 ms inside the program.
-- Audio setup must stay off the window's thread: WASAPI wants multithreaded COM and the
-  window refuses to open after that. Device lists are fetched on a helper thread.
-- The gate listens to 100 Hz to 8 kHz. The Linux plugin's gate turned out to be nearly deaf
-  above a few kHz, so thresholds do not carry over one to one.
-- Compressor and de-esser match the Linux chain to 0.1 dB on test tones.
-- Processing the real microphone in place (an APO, like Equalizer APO) was tried and dropped:
-  it means switching off a Windows audio protection on every machine.
+MIT. VB-Cable is made by VB-Audio and has its own license, which is why AudioFX downloads
+it from their site instead of bundling it.

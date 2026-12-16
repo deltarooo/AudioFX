@@ -1,0 +1,36 @@
+# Pushing a tag like v0.3.0 builds AudioFX on Windows and publishes AudioFX-Setup.exe as a
+# release. The app checks that release for updates, so the tag has to match app/Cargo.toml.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check the tag matches the app version
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path app/Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          if ("v$version" -ne "${{ github.ref_name }}") { throw "tag ${{ github.ref_name }} but app/Cargo.toml says $version" }
+
+      - name: Build
+        run: cargo build --release -p audiofx
+
+      - name: Test
+        run: cargo test --release
+
+      - name: Publish
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          Copy-Item target/release/audiofx.exe AudioFX-Setup.exe
+          gh release create "${{ github.ref_name }}" AudioFX-Setup.exe --title "AudioFX ${{ github.ref_name }}" --generate-notes
