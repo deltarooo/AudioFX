@@ -100,8 +100,66 @@ fn find_mic(wanted: &str) -> WasapiRes<Option<Device>> {
 
 /// Where a voice comes from.
 enum Mic {
-    Wasapi { client: AudioClient, event: Handle, capture: AudioCaptureClient, bytes: VecDeque<u8> },
+    Wasapi { client: AudioClient, event: Handle, capture: AudioCaptureClient, bytes: VecDeque<u8>, decoder: Decoder },
     Asio(AsioInput),
+}
+
+/// Turns what a mic delivers into mono at RATE. Usually Windows converts and this only mixes the
+/// channels, but some drivers only take their own format and then this does all of it.
+struct Decoder {
+    channels: usize,
+    sample_bytes: usize,
+    float: bool,
+    /// Device samples per output sample, 1 when the rate already matches.
+    step: f64,
+    phase: f64,
+    last: f32,
+}
+
+impl Decoder {
+    fn converted() -> Self {
+        Decoder { channels: CH, sample_bytes: 4, float: true, step: 1.0, phase: 0.0, last: 0.0 }
+    }
+
+    fn native(format: &WaveFormat) -> Res<Self> {
+        let channels = format.get_nchannels().max(1) as usize;
+        let sample_bytes = format.get_blockalign() as usize / channels;
+        let float = matches!(format.get_subformat()?, SampleType::Float);
+        if !matches!((float, sample_bytes), (true, 4) | (false, 2..=4)) {
+            return Err(format!("{} bit samples aren't supported", sample_bytes * 8).into());
+        }
+        Ok(Decoder { channels, sample_bytes, float, step: format.get_samplespersec() as f64 / RATE as f64, phase: 0.0, last: 0.0 })
+    }
+
+    fn sample(&self, b: &[u8]) -> f32 {
+        match (self.float, self.sample_bytes) {
+            (true, _) => f32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+            (false, 2) => i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0,
+            // 24 bit goes into the top of an i32 so the sign comes along
+            (false, 3) => i32::from_le_bytes([0, b[0], b[1], b[2]]) as f32 / 2147483648.0,
+            _ => i32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f32 / 2147483648.0,
+        }
+    }
+
+    fn decode(&mut self, bytes: &mut VecDeque<u8>, mono: &mut Vec<f32>) {
+        let frame_bytes = self.channels * self.sample_bytes;
+        let mut frame = vec![0u8; frame_bytes];
+        while bytes.len() >= frame_bytes {
+            frame.iter_mut().for_each(|b| *b = bytes.pop_front().unwrap());
+            let value = frame.chunks_exact(self.sample_bytes).map(|b| self.sample(b)).sum::<f32>() / self.channels as f32;
+            if self.step == 1.0 {
+                mono.push(value);
+                continue;
+            }
+            // straight lines between device samples, plenty for a voice
+            while self.phase < 1.0 {
+                mono.push(self.last + (value - self.last) * self.phase as f32);
+                self.phase += self.step;
+            }
+            self.phase -= 1.0;
+            self.last = value;
+        }
+    }
 }
 
 struct OpenMic {
@@ -133,10 +191,19 @@ impl Mic {
         }
         let mut client = named(&label, device.get_iaudioclient())?;
         let (_, min) = named(&label, client.get_device_period())?;
-        named(&label, client.initialize_client(&format(), &Direction::Capture, &StreamMode::EventsShared { autoconvert: true, buffer_duration_hns: min }))?;
+        let decoder = match client.initialize_client(&format(), &Direction::Capture, &StreamMode::EventsShared { autoconvert: true, buffer_duration_hns: min }) {
+            Ok(()) => Decoder::converted(),
+            // the driver won't let Windows convert, so take its own format, which it can't refuse
+            Err(_) => {
+                client = named(&label, device.get_iaudioclient())?;
+                let native = named(&label, client.get_mixformat())?;
+                named(&label, client.initialize_client(&native, &Direction::Capture, &StreamMode::EventsShared { autoconvert: false, buffer_duration_hns: min }))?;
+                named(&label, Decoder::native(&native))?
+            }
+        };
         let event = client.set_get_eventhandle()?;
         let capture = client.get_audiocaptureclient()?;
-        Ok(Some(OpenMic { mic: Mic::Wasapi { client, event, capture, bytes: VecDeque::new() }, label }))
+        Ok(Some(OpenMic { mic: Mic::Wasapi { client, event, capture, bytes: VecDeque::new(), decoder }, label }))
     }
 
     fn start(&self) -> Res<()> {
@@ -161,21 +228,14 @@ impl Mic {
         mono.clear();
         match self {
             Mic::Asio(asio) => Ok(asio.read(mono, wait)),
-            Mic::Wasapi { event, capture, bytes, .. } => {
+            Mic::Wasapi { event, capture, bytes, decoder, .. } => {
                 if !wait.is_zero() && event.wait_for_event(wait.as_millis() as u32).is_err() {
                     return Ok(false);
                 }
                 while capture.get_next_packet_size()?.unwrap_or(0) > 0 {
                     capture.read_from_device_to_deque(bytes)?;
                 }
-                while bytes.len() >= CH * 4 {
-                    let mut sum = 0.0;
-                    for _ in 0..CH {
-                        let b = [bytes.pop_front().unwrap(), bytes.pop_front().unwrap(), bytes.pop_front().unwrap(), bytes.pop_front().unwrap()];
-                        sum += f32::from_le_bytes(b);
-                    }
-                    mono.push(sum / CH as f32);
-                }
+                decoder.decode(bytes, mono);
                 Ok(true)
             }
         }
@@ -436,4 +496,36 @@ pub fn play(file: &str, done: Arc<AtomicBool>) {
         let _ = result;
         done.store(true, Ordering::Relaxed);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn decoder(channels: usize, sample_bytes: usize, float: bool, rate: f64) -> Decoder {
+        Decoder { channels, sample_bytes, float, step: rate / RATE as f64, phase: 0.0, last: 0.0 }
+    }
+
+    #[test]
+    fn ints_keep_their_sign_and_size() {
+        let mut mono = Vec::new();
+        let mut bytes: VecDeque<u8> = [0x00, 0x00, 0xC0, 0x00, 0x00, 0x40].into_iter().collect();
+        decoder(2, 3, false, 48000.0).decode(&mut bytes, &mut mono);
+        assert_eq!(mono, [0.0]);
+        let mut bytes: VecDeque<u8> = (-16384i16).to_le_bytes().into_iter().collect();
+        decoder(1, 2, false, 48000.0).decode(&mut bytes, &mut mono);
+        assert_eq!(mono, [0.0, -0.5]);
+    }
+
+    #[test]
+    fn other_rates_come_out_at_ours() {
+        let mut d = decoder(1, 4, true, 44100.0);
+        let mut mono = Vec::new();
+        for _ in 0..100 {
+            let mut bytes: VecDeque<u8> = std::iter::repeat_n(0.5f32.to_le_bytes(), 441).flatten().collect();
+            d.decode(&mut bytes, &mut mono);
+        }
+        assert!((mono.len() as i64 - 48000).abs() <= 1, "{}", mono.len());
+        assert!(mono[10..].iter().all(|v| (v - 0.5).abs() < 1e-6));
+    }
 }
