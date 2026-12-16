@@ -18,6 +18,8 @@ const ATTACK_MS: f32 = 5.0;
 const RELEASE_MS: f32 = 120.0;
 const MAX_HOLD_MS: f32 = 2000.0;
 const DENORMAL: f32 = 1e-20;
+// the key's filters can ring a little above the input's own peak
+const KEY_OVERSHOOT: f32 = 2.0;
 
 fn samples(ms: f32) -> f32 {
     ms * 0.001 * RATE
@@ -73,6 +75,12 @@ impl Gate {
         self.open = 10f32.powf(threshold_db / 10.0);
         self.close = 10f32.powf((threshold_db - CLOSE_BELOW_DB) / 10.0);
         self.hold = samples(hold_ms.clamp(0.0, MAX_HOLD_MS));
+    }
+
+    /// True when the gate is fully shut and a block peaking at `peak` can't open it.
+    pub fn stays_shut(&self, peak: f32) -> bool {
+        // the level is 2 x power, see run
+        self.on && self.gain == 0.0 && 2.0 * peak * peak * KEY_OVERSHOOT < self.open
     }
 
     #[inline]

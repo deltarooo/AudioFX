@@ -24,7 +24,7 @@ mod imp {
     use windows::Win32::System::Threading::CreateMutexW;
     use windows::Win32::System::Time::{GetTimeZoneInformation, TIME_ZONE_INFORMATION};
     use windows::Win32::UI::Shell::ShellExecuteW;
-    use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, SetForegroundWindow, ShowWindow, SW_HIDE, SW_RESTORE, SW_SHOWNORMAL};
+    use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, IsIconic, IsWindowVisible, SetForegroundWindow, ShowWindow, SW_HIDE, SW_RESTORE, SW_SHOWNORMAL};
 
     const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
     static TRAY: OnceLock<usize> = OnceLock::new();
@@ -40,6 +40,11 @@ mod imp {
                 let _ = SetForegroundWindow(hwnd);
             }
         }
+    }
+
+    /// False while the window is in the tray or minimized.
+    pub fn window_shown() -> bool {
+        window().is_none_or(|hwnd| unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() })
     }
 
     pub fn hide_to_tray() -> bool {
@@ -137,6 +142,9 @@ mod imp {
     pub fn hide_to_tray() -> bool {
         false
     }
+    pub fn window_shown() -> bool {
+        true
+    }
     pub fn first_instance() -> bool {
         true
     }
@@ -152,7 +160,7 @@ mod imp {
     pub fn start_tray() {}
 }
 
-pub use imp::{autostart_enabled, first_instance, hide_to_tray, set_autostart, set_autostart_for, start_tray};
+pub use imp::{autostart_enabled, first_instance, hide_to_tray, set_autostart, set_autostart_for, start_tray, window_shown};
 use imp::offset_seconds;
 
 pub fn open_folder(path: &Path) {

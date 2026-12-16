@@ -144,3 +144,14 @@ fn table_for_comparison_with_linux() {
     }
 }
 
+#[test]
+fn quiet_mic_behind_a_shut_gate_wakes_up_at_once() {
+    let p = Params { gate_on: true, gate_threshold: -40.0, gate_hold: 0.0, gain: 0.0, ..bypass() };
+    let mut x = sine(1000.0, -80.0, 2.0);
+    let start = x.len();
+    x.extend(sine(1000.0, -10.0, 0.2));
+    let out = run(&p, x);
+    assert_eq!(peak_db(&out[start - 4800..start]), to_db(0.0));
+    // the gate opens within its 5 ms attack, same as when the chain never went idle
+    assert!(peak_db(&out[start + 480..start + 960]) > -12.0, "came out at {}", peak_db(&out[start + 480..start + 960]));
+}

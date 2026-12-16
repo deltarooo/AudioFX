@@ -14,6 +14,8 @@ use denoise::Denoiser;
 use dynamics::{Compressor, Gate, Limiter};
 
 pub const RATE: f32 = 48000.0;
+// how long the gate has to sit shut on a quiet mic before the chain stops running for it
+const IDLE_AFTER: usize = RATE as usize / 2;
 
 pub struct Chain {
     params: Params,
@@ -27,6 +29,8 @@ pub struct Chain {
     ds_high: Biquad,
     ds_comp: Compressor,
     limiter: Limiter,
+    /// Samples in a row that came in too quiet to open the shut gate.
+    quiet: usize,
 }
 
 impl Chain {
@@ -44,6 +48,7 @@ impl Chain {
             ds_high: Biquad::default(),
             ds_comp: Compressor::new(0.5, 1.5, 60.0, 3.0),
             limiter: Limiter::new(0.15),
+            quiet: 0,
         };
         chain.set(params);
         chain
@@ -78,6 +83,10 @@ impl Chain {
     }
 
     pub fn process(&mut self, buf: &mut [f32]) {
+        if self.idle(buf) {
+            buf.fill(0.0);
+            return;
+        }
         for s in buf.iter_mut() {
             *s = self.low_cut.run(*s) * self.gain;
         }
@@ -93,6 +102,18 @@ impl Chain {
             x = low - self.ds_comp.run(high);
             *s = self.limiter.run(x);
         }
+    }
+
+    /// A mic behind a shut gate puts out silence anyway, so once it has been quiet for a while the
+    /// chain is skipped. The check is on the sound before denoise, which only makes it quieter.
+    fn idle(&mut self, buf: &[f32]) -> bool {
+        let peak = buf.iter().fold(0.0f32, |m, s| m.max(s.abs())) * self.gain;
+        if !self.gate.stays_shut(peak) {
+            self.quiet = 0;
+            return false;
+        }
+        self.quiet = self.quiet.saturating_add(buf.len());
+        self.quiet > IDLE_AFTER
     }
 }
 

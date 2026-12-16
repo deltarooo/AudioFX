@@ -31,6 +31,13 @@ const OUTPUT_PANEL_WIDTH: f32 = 316.0;
 // below this the effect tiles go in two rows of three
 const SIX_TILES_WIDTH: f32 = 600.0;
 const METER_FLOOR: f32 = -60.0;
+// the level readout shows a number down to here
+const HEARD_FLOOR: f32 = -90.0;
+// redraws while a meter moves, while still, and while the window is in the tray. the slow ones
+// still have to run: device changes are picked up in tick
+const MOVING_FRAME: Duration = Duration::from_millis(33);
+const STILL_FRAME: Duration = Duration::from_millis(500);
+const HIDDEN_FRAME: Duration = Duration::from_secs(1);
 // speech peaks should land in here
 const TARGET_LOW: f32 = -18.0;
 const TARGET_HIGH: f32 = -6.0;
@@ -186,6 +193,18 @@ impl App {
         }
     }
 
+    fn next_frame(&self) -> Duration {
+        if !crate::system::window_shown() {
+            return HIDDEN_FRAME;
+        }
+        let moving = self.out_db > METER_FLOOR
+            || self.held_db > HEARD_FLOOR
+            || self.mic_db.values().any(|&db| db > METER_FLOOR)
+            || self.playing.is_some()
+            || self.shared.recording.load(Ordering::Relaxed);
+        if moving { MOVING_FRAME } else { STILL_FRAME }
+    }
+
     fn tick(&mut self) {
         let fall = |old: f32, new: f32| new.max(old - 1.5);
         self.in_db = fall(self.in_db, to_db(Shared::take_peak(&self.shared.in_peak)));
@@ -267,7 +286,7 @@ impl eframe::App for App {
             egui::ScrollArea::vertical().id_salt("sound").auto_shrink([false, false]).show(ui, |ui| self.sound_panel(ui));
         });
         self.commit(&before);
-        ctx.request_repaint_after(Duration::from_millis(33));
+        ctx.request_repaint_after(self.next_frame());
     }
 }
 
@@ -542,7 +561,7 @@ impl App {
 
     fn level_card(&mut self, ui: &mut Ui) {
         let running = self.shared.running.load(Ordering::Relaxed);
-        let heard = running && self.held_db > -90.0;
+        let heard = running && self.held_db > HEARD_FLOOR;
         card(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Level").size(13.5).strong().color(TEXT)).on_hover_text("Talk normally. Your loudest words should land in the green band.");
