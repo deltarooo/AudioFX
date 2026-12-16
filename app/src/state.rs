@@ -30,6 +30,8 @@ pub struct Settings {
     /// The output the music channel plays into, empty when there is no music channel.
     pub music_device: String,
     pub autostart: bool,
+    /// The first-start setup was finished or skipped.
+    pub setup_done: bool,
     pub preset: String,
     #[serde(flatten)]
     pub params: Params,
@@ -59,6 +61,7 @@ impl Default for Settings {
             music_apps: Vec::new(),
             music_device: String::new(),
             autostart: false,
+            setup_done: false,
             preset: "Flat".into(),
             params: Params::default(),
         }
@@ -197,6 +200,10 @@ impl Settings {
             let input = s.input.clone();
             s.add_mic(&input);
             s.set_live(&input, true);
+        }
+        // someone who already had settings got AudioFX going without the setup
+        if raw.get("setup_done").is_none() && raw.is_object() {
+            s.setup_done = true;
         }
         s
     }

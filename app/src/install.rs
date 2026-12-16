@@ -2,11 +2,12 @@
 //! everything goes under the user's own folders and registry.
 //!
 //! The setup file is this same program under another name. Started as "AudioFX-Setup.exe"
-//! (or with --install) it copies itself into place instead of opening the window.
+//! (or with --install) it copies itself into place instead of opening the window. An update is
+//! the new setup file started with --update: it swaps the program quietly and starts it again.
 
 #[cfg(windows)]
 mod imp {
-    use crate::{cable, state, system};
+    use crate::{state, system};
     use std::os::windows::process::CommandExt;
     use std::path::PathBuf;
     use std::process::Command;
@@ -17,6 +18,8 @@ mod imp {
 
     const UNINSTALL_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\AudioFX";
     const NO_WINDOW: u32 = 0x0800_0000;
+    // the copy being replaced may take a moment to let go of its file
+    const COPY_TRIES: u32 = 10;
 
     fn install_dir() -> PathBuf {
         PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("Programs").join("AudioFX")
@@ -87,15 +90,26 @@ mod imp {
         let _ = key.set_value("EstimatedSize", &size);
     }
 
+    fn copy_into_place(target: &PathBuf) -> std::io::Result<()> {
+        std::fs::create_dir_all(target.parent().unwrap())?;
+        let mut tries = 0;
+        loop {
+            match std::fs::copy(std::env::current_exe()?, target) {
+                Ok(_) => break,
+                Err(_) if tries < COPY_TRIES => {
+                    tries += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(300));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        // the copy came from a download, Windows would otherwise warn again on every start
+        let _ = std::fs::remove_file(format!("{}:Zone.Identifier", target.display()));
+        Ok(())
+    }
+
     /// Returns the process exit code.
     pub fn install(silent: bool, autostart: bool) -> i32 {
-        // no point installing something that cannot run yet
-        if !cable::installed() {
-            if !silent {
-                cable::ask_to_install();
-            }
-            return 2;
-        }
         let dir = install_dir();
         if !silent && !ask(&format!("Install AudioFX {} for this Windows account?\n\nIt goes into\n{}\nand gets a Start menu entry. No administrator rights are needed.", env!("CARGO_PKG_VERSION"), dir.display())) {
             return 1;
@@ -106,15 +120,12 @@ mod imp {
         state::adopt_old_settings();
         remove_mic_fx();
         let target = dir.join("AudioFX.exe");
-        let copied = std::fs::create_dir_all(&dir).and_then(|_| std::fs::copy(std::env::current_exe()?, &target));
-        if let Err(error) = copied {
+        if let Err(error) = copy_into_place(&target) {
             if !silent {
                 tell(&format!("Could not install into\n{}\n\n{error}", dir.display()));
             }
             return 3;
         }
-        // the copy came from a download, Windows would otherwise warn again on every start
-        let _ = std::fs::remove_file(format!("{}:Zone.Identifier", target.display()));
         let _ = write_shortcut(&target);
         register(&target);
         system::set_autostart_for(&target, autostart);
@@ -125,9 +136,22 @@ mod imp {
         if silent {
             return 0;
         }
-        if ask("AudioFX is installed.\n\nIn Discord, OBS and other apps, choose \"CABLE Output\" as your microphone.\n\nStart AudioFX now?") {
+        if ask("AudioFX is installed.\n\nStart it now? It walks you through the rest of the setup.") {
             let _ = Command::new(&target).spawn();
         }
+        0
+    }
+
+    pub fn update() -> i32 {
+        stop_running();
+        let target = install_dir().join("AudioFX.exe");
+        if let Err(error) = copy_into_place(&target) {
+            tell(&format!("The update couldn't replace AudioFX.\n\n{error}"));
+            return 3;
+        }
+        let _ = write_shortcut(&target);
+        register(&target);
+        let _ = Command::new(&target).spawn();
         0
     }
 
@@ -171,9 +195,12 @@ mod imp {
     pub fn uninstall(_silent: bool) -> i32 {
         0
     }
+    pub fn update() -> i32 {
+        0
+    }
     pub fn is_setup_file() -> bool {
         false
     }
 }
 
-pub use imp::{install, is_setup_file, uninstall};
+pub use imp::{install, is_setup_file, uninstall, update};

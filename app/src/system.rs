@@ -97,9 +97,9 @@ mod imp {
         winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER).open_subkey(RUN_KEY).and_then(|k| k.get_value::<String, _>("AudioFX")).is_ok()
     }
 
-    pub fn open_folder(path: &Path) {
-        let _ = std::fs::create_dir_all(path);
-        let wide: Vec<u16> = path.as_os_str().to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
+    /// A folder, or a web page in the default browser.
+    pub fn open(target: &str) {
+        let wide: Vec<u16> = target.encode_utf16().chain(std::iter::once(0)).collect();
         unsafe {
             ShellExecuteW(None, w!("open"), windows::core::PCWSTR(wide.as_ptr()), None, None, SW_SHOWNORMAL);
         }
@@ -156,7 +156,7 @@ mod imp {
     pub fn autostart_enabled() -> bool {
         false
     }
-    pub fn open_folder(_path: &Path) {}
+    pub fn open(_target: &str) {}
     pub fn start_tray() {}
 }
 
@@ -164,5 +164,10 @@ pub use imp::{autostart_enabled, first_instance, hide_to_tray, set_autostart, se
 use imp::offset_seconds;
 
 pub fn open_folder(path: &Path) {
-    imp::open_folder(path)
+    let _ = std::fs::create_dir_all(path);
+    imp::open(&path.to_string_lossy())
+}
+
+pub fn open_url(url: &str) {
+    imp::open(url)
 }

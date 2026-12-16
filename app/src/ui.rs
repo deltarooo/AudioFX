@@ -10,6 +10,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+mod help;
+use help::Overlay;
+
 const BG: Color32 = Color32::from_rgb(17, 18, 20);
 const CARD: Color32 = Color32::from_rgb(24, 25, 29);
 const CARD_HOVER: Color32 = Color32::from_rgb(32, 34, 39);
@@ -161,6 +164,10 @@ pub struct App {
     playing: Option<(String, Arc<AtomicBool>)>,
     record_started: Option<Instant>,
     logo: egui::TextureHandle,
+    overlay: Option<Overlay>,
+    cable_found: bool,
+    cable: crate::setup::CableSetup,
+    updater: crate::update::Updater,
 }
 
 impl App {
@@ -169,7 +176,12 @@ impl App {
         let size = crate::system::ICON_SIZE as usize;
         let logo = cc.egui_ctx.load_texture("logo", egui::ColorImage::from_rgba_unmultiplied([size, size], &crate::icon::draw(size as u32)), egui::TextureOptions::LINEAR);
         let settings = shared.settings.lock().unwrap().clone();
+        let cable_found = crate::cable::installed();
         App {
+            overlay: (!settings.setup_done || !cable_found).then_some(Overlay::Setup),
+            cable_found,
+            cable: crate::setup::CableSetup::new(),
+            updater: crate::update::Updater::new(),
             shared,
             saved: settings.clone(),
             settings,
@@ -197,7 +209,8 @@ impl App {
         if !crate::system::window_shown() {
             return HIDDEN_FRAME;
         }
-        let moving = self.out_db > METER_FLOOR
+        let moving = self.overlay.is_some()
+            || self.out_db > METER_FLOOR
             || self.held_db > HEARD_FLOOR
             || self.mic_db.values().any(|&db| db > METER_FLOOR)
             || self.playing.is_some()
@@ -206,6 +219,7 @@ impl App {
     }
 
     fn tick(&mut self) {
+        self.updater.tick();
         let fall = |old: f32, new: f32| new.max(old - 1.5);
         self.in_db = fall(self.in_db, to_db(Shared::take_peak(&self.shared.in_peak)));
         self.out_db = fall(self.out_db, to_db(Shared::take_peak(&self.shared.out_peak)));
@@ -228,6 +242,7 @@ impl App {
             }
             self.outputs = engine::outputs();
             self.window_apps = window_apps();
+            self.cable_found = crate::cable::installed();
         }
         if let Some(take) = self.shared.take_done.lock().unwrap().take() {
             self.takes.insert(0, take);
@@ -285,6 +300,7 @@ impl eframe::App for App {
         egui::CentralPanel::default().frame(panel(24, 20)).show(ctx, |ui| {
             egui::ScrollArea::vertical().id_salt("sound").auto_shrink([false, false]).show(ui, |ui| self.sound_panel(ui));
         });
+        self.overlays(ctx);
         self.commit(&before);
         ctx.request_repaint_after(self.next_frame());
     }
@@ -301,6 +317,8 @@ impl App {
                 toggle(ui, &mut self.settings.enabled, true).on_hover_text("Turns AudioFX off, nothing reaches the cable then");
                 ui.add_space(4.0);
                 self.settings_menu(ui);
+                self.help_button(ui);
+                self.update_pill(ui);
                 if let Some(app) = sharing() {
                     ui.add_space(8.0);
                     if share_pill(ui, &app).on_hover_text("The mouse back button shares the app under the cursor. Click to stop.").clicked() {
@@ -345,6 +363,11 @@ impl App {
             ui.add_space(4.0);
             if link(ui, "Open the takes folder", TEXT) {
                 crate::system::open_folder(&state::takes_dir());
+            }
+            ui.add_space(4.0);
+            if link(ui, &format!("Version {}, check for updates", crate::update::current_version()), TEXT) {
+                self.updater.check();
+                self.overlay = Some(Overlay::Update);
             }
         });
     }

@@ -11,6 +11,7 @@ mod install;
 mod music;
 #[cfg(windows)]
 mod output;
+mod setup;
 #[cfg(windows)]
 mod share;
 #[cfg(windows)]
@@ -18,6 +19,7 @@ mod speakers;
 mod state;
 mod system;
 mod ui;
+mod update;
 
 use std::sync::atomic::Ordering;
 
@@ -26,6 +28,9 @@ fn main() {
     let flag = |name: &str| args.iter().any(|a| a == name);
     let value = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
 
+    if flag("--update") {
+        std::process::exit(install::update());
+    }
     if flag("--uninstall") {
         std::process::exit(install::uninstall(flag("--silent")));
     }
@@ -39,18 +44,12 @@ fn main() {
         std::process::exit(music::print_pcm(rate));
     }
 
-    let found = cable::installed() && !flag("--pretend-no-cable");
-
     // for scripts and for testing over ssh, where a dialog would never be seen
     if flag("--check") {
+        let found = cable::installed();
         println!("cable: {}", if found { "installed" } else { "missing" });
         std::process::exit(if found { 0 } else { 2 });
     }
-    if !found {
-        cable::ask_to_install();
-        std::process::exit(2);
-    }
-
     if !flag("--headless") && !system::first_instance() {
         return;
     }
