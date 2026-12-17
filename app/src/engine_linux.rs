@@ -25,8 +25,8 @@ const CUSHION: usize = RATE / 100;
 const SLACK: usize = RATE / 50;
 // past this the lead mic has fallen behind (a busy PC), old blocks go so the voice catches up
 const MAX_BEHIND_BLOCKS: usize = 4;
-// what an output may hold before blocks are skipped, so a slow device can't build up delay
-const MAX_OUTPUT_MS: u64 = 60;
+// what an output may have queued before blocks are skipped, so a slow device can't build up delay
+const MAX_OUTPUT: usize = RATE * 60 / 1000;
 const OUTPUT_TARGET_MS: u32 = 30;
 
 fn spec() -> Spec {
@@ -124,23 +124,42 @@ impl Source {
     }
 }
 
-/// Somewhere the voice is played: the virtual mic or a speaker.
+/// Somewhere the voice is played: the virtual mic or a speaker. Each one is written on its own
+/// thread, a write waits for its device, so writing them one after another can take longer than
+/// the audio in them.
 struct Output {
-    stream: Simple,
+    blocks: mpsc::Sender<Vec<f32>>,
 }
 
 impl Output {
     fn open(device: Option<&str>, what: &str) -> Res<Self> {
-        Ok(Output { stream: open(Direction::Playback, device, what)? })
+        let stream = open(Direction::Playback, device, what)?;
+        let (send, receive) = mpsc::channel();
+        std::thread::spawn(move || play_blocks(stream, receive));
+        Ok(Output { blocks: send })
     }
 
-    fn write(&mut self, samples: &[f32], volume: f32) -> Res<()> {
+    fn write(&self, samples: &[f32], volume: f32) -> Res<()> {
+        let scaled = samples.iter().map(|s| s * volume).collect();
+        self.blocks.send(scaled).map_err(|_| "an output stopped".to_string())
+    }
+}
+
+/// Plays what the voice loop hands over, at the pace of the device.
+fn play_blocks(stream: Simple, blocks: Receiver<Vec<f32>>) {
+    let mut pending: VecDeque<Vec<f32>> = VecDeque::new();
+    while let Ok(block) = blocks.recv() {
+        pending.push_back(block);
+        pending.extend(blocks.try_iter());
         // a device that plays slower than the mic sends would otherwise hold on to more and more
-        if self.stream.get_latency().is_ok_and(|l| l.0 > MAX_OUTPUT_MS * 1000) {
-            return Ok(());
+        while pending.iter().map(Vec::len).sum::<usize>() > MAX_OUTPUT {
+            pending.pop_front();
         }
-        let scaled: Vec<f32> = samples.iter().map(|s| s * volume).collect();
-        self.stream.write(bytes(&scaled)).map_err(|e| format!("{e}"))
+        for block in pending.drain(..) {
+            if stream.write(bytes(&block)).is_err() {
+                return;
+            }
+        }
     }
 }
 
@@ -191,8 +210,8 @@ fn session(shared: &Arc<Shared>) -> Res<()> {
         std::thread::sleep(Duration::from_secs(2));
         return Ok(());
     }
-    let mut voice = Output::open(Some(pulse::SINK), "Voice")?;
-    let mut monitors = if settings.monitor { open_monitors(&settings)? } else { Vec::new() };
+    let voice = Output::open(Some(pulse::SINK), "Voice")?;
+    let monitors = if settings.monitor { open_monitors(&settings)? } else { Vec::new() };
     let mut monitor_volume = db(settings.monitor_volume);
     let mut recorder: Option<Recorder> = None;
 
@@ -260,7 +279,7 @@ fn session(shared: &Arc<Shared>) -> Res<()> {
         }
 
         voice.write(&mix, 1.0)?;
-        for out in &mut monitors {
+        for out in &monitors {
             out.write(&mix, monitor_volume)?;
         }
 
