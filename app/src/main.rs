@@ -71,7 +71,7 @@ fn main() {
         if settings.outputs.is_empty() {
             settings.outputs.extend(speakers::current_default());
         }
-        share::set_button(settings.share_button);
+        share::set_key(settings.share_button, settings.share_key);
     }
     #[cfg(not(windows))]
     if settings.outputs.is_empty() {

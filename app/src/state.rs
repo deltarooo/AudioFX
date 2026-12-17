@@ -28,8 +28,9 @@ pub struct Settings {
     pub outputs: Vec<String>,
     pub monitor: bool,
     pub monitor_volume: f32,
-    /// Mouse back button shares the app under the cursor onto the mic.
+    /// The share key shares the app under the cursor onto the mic.
     pub share_button: bool,
+    pub share_key: ShareKey,
     /// Apps that play on the music channel instead of the speakers, by program name.
     pub music_apps: Vec<String>,
     /// The output the music channel plays into, empty when there is no music channel.
@@ -42,6 +43,22 @@ pub struct Settings {
     pub preset: String,
     #[serde(flatten)]
     pub params: Params,
+}
+
+/// A Windows virtual-key code with MOD_* flags. The mouse buttons have key codes too.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ShareKey {
+    pub code: u32,
+    pub modifiers: u32,
+}
+
+// VK_XBUTTON1, the mouse back button
+const MOUSE_BACK: u32 = 5;
+
+impl Default for ShareKey {
+    fn default() -> Self {
+        ShareKey { code: MOUSE_BACK, modifiers: 0 }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -65,6 +82,7 @@ impl Default for Settings {
             monitor: false,
             monitor_volume: 0.0,
             share_button: true,
+            share_key: ShareKey::default(),
             music_apps: Vec::new(),
             music_device: String::new(),
             autostart: false,

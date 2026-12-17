@@ -1,4 +1,5 @@
-//! Sharing an app onto the mic. The mouse back button picks the app under the cursor, its
+//! Sharing an app onto the mic. The share key (the mouse back button unless changed) picks the
+//! app under the cursor, its
 //! sound is captured on its own (Windows can record one program and its children) and mixed
 //! into what the others hear. A red frame sits on the shared window while it lasts.
 use std::cell::RefCell;
@@ -6,6 +7,7 @@ use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
+use crate::state::ShareKey;
 use std::time::Instant;
 use wasapi::{initialize_mta, AudioClient, Direction, SampleType, StreamMode, WaveFormat};
 use windows::core::{w, PCWSTR, PWSTR};
@@ -13,6 +15,7 @@ use windows::Win32::Foundation::{CloseHandle, COLORREF, HWND, LPARAM, LRESULT, P
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::System::Threading::{GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -25,6 +28,10 @@ const WAIT_MS: u32 = 200;
 
 const WM_TOGGLE: u32 = WM_APP + 1;
 const WM_STOP: u32 = WM_APP + 2;
+const WM_SET_KEY: u32 = WM_APP + 3;
+const WM_LISTEN: u32 = WM_APP + 4;
+const WM_LISTENED: u32 = WM_APP + 5;
+const HOTKEY_ID: i32 = 1;
 const TIMER: usize = 1;
 const TIMER_MS: u32 = 40;
 
@@ -45,7 +52,11 @@ const SKIP_CLASSES: [&str; 4] = ["Progman", "WorkerW", "Shell_TrayWnd", "Shell_S
 const STORE_FRAME_CLASS: &str = "ApplicationFrameWindow";
 const STORE_APP_CLASS: PCWSTR = w!("Windows.UI.Core.CoreWindow");
 
-static BUTTON_ON: AtomicBool = AtomicBool::new(true);
+static KEY_ON: AtomicBool = AtomicBool::new(true);
+static KEY_CODE: AtomicU32 = AtomicU32::new(VK_XBUTTON1.0 as u32);
+static KEY_MODIFIERS: AtomicU32 = AtomicU32::new(0);
+static LISTENING: AtomicBool = AtomicBool::new(false);
+static HEARD: Mutex<Option<ShareKey>> = Mutex::new(None);
 static THREAD: AtomicU32 = AtomicU32::new(0);
 static WAITING: Mutex<VecDeque<f32>> = Mutex::new(VecDeque::new());
 static MIXING: AtomicBool = AtomicBool::new(false);
@@ -62,15 +73,70 @@ pub fn problem() -> String {
     PROBLEM.lock().unwrap().clone()
 }
 
-pub fn set_button(on: bool) {
-    BUTTON_ON.store(on, Ordering::Relaxed);
+pub fn set_key(on: bool, key: ShareKey) {
+    KEY_ON.store(on, Ordering::Relaxed);
+    KEY_CODE.store(key.code, Ordering::Relaxed);
+    KEY_MODIFIERS.store(key.modifiers, Ordering::Relaxed);
+    post(WM_SET_KEY);
+}
+
+/// Waits for the new share key. A mouse button is caught here, a key by the window, which
+/// hands it over with `hear`. Global keyboard hooks get blocked by some anti-cheats.
+pub fn listen() {
+    HEARD.lock().unwrap().take();
+    LISTENING.store(true, Ordering::Relaxed);
+    post(WM_LISTEN);
+}
+
+pub fn listening() -> bool {
+    LISTENING.load(Ordering::Relaxed)
+}
+
+/// What was pressed after `listen`, once.
+pub fn heard() -> Option<ShareKey> {
+    HEARD.lock().unwrap().take()
+}
+
+/// "Ctrl + F9", "Mouse back button".
+pub fn key_label(key: ShareKey) -> String {
+    let mouse = match VIRTUAL_KEY(key.code as u16) {
+        VK_MBUTTON => Some("Middle mouse button"),
+        VK_XBUTTON1 => Some("Mouse back button"),
+        VK_XBUTTON2 => Some("Mouse forward button"),
+        _ => None,
+    };
+    if let Some(name) = mouse {
+        return name.into();
+    }
+    let modifiers = [(MOD_CONTROL, "Ctrl"), (MOD_ALT, "Alt"), (MOD_SHIFT, "Shift"), (MOD_WIN, "Win")];
+    let mut parts: Vec<String> = modifiers.iter().filter(|(m, _)| key.modifiers & m.0 != 0).map(|(_, name)| name.to_string()).collect();
+    parts.push(key_name(key.code));
+    parts.join(" + ")
+}
+
+fn key_name(code: u32) -> String {
+    let scan = unsafe { MapVirtualKeyW(code, MAPVK_VK_TO_VSC) };
+    // without the extended bit Windows names these after the number pad keys they share a scan code with
+    let extended = [VK_INSERT, VK_DELETE, VK_HOME, VK_END, VK_PRIOR, VK_NEXT, VK_LEFT, VK_RIGHT, VK_UP, VK_DOWN, VK_DIVIDE, VK_NUMLOCK];
+    let flag = if extended.iter().any(|k| k.0 as u32 == code) { 1 << 24 } else { 0 };
+    let mut buf = [0u16; 64];
+    let n = unsafe { GetKeyNameTextW(((scan << 16) | flag) as i32, &mut buf) };
+    if n > 0 {
+        String::from_utf16_lossy(&buf[..n as usize])
+    } else {
+        format!("Key {code}")
+    }
 }
 
 pub fn stop() {
+    post(WM_STOP);
+}
+
+fn post(message: u32) {
     let thread = THREAD.load(Ordering::Relaxed);
     if thread != 0 {
         unsafe {
-            let _ = PostThreadMessageW(thread, WM_STOP, WPARAM(0), LPARAM(0));
+            let _ = PostThreadMessageW(thread, message, WPARAM(0), LPARAM(0));
         }
     }
 }
@@ -172,11 +238,22 @@ pub fn start() {
         let class = WNDCLASSW { lpfnWndProc: Some(frame_proc), hInstance: instance.into(), lpszClassName: w!("AudioFXShareFrame"), ..Default::default() };
         RegisterClassW(&class);
         let Ok(_hook) = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook), Some(instance.into()), 0) else { return };
+        register_key();
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
             match msg.message {
                 WM_TOGGLE => toggle(POINT { x: msg.wParam.0 as i32, y: msg.lParam.0 as i32 }),
+                WM_HOTKEY => {
+                    let mut at = POINT::default();
+                    if GetCursorPos(&mut at).is_ok() {
+                        toggle(at);
+                    }
+                }
                 WM_STOP => end(),
+                WM_SET_KEY => register_key(),
+                // the old key is let go meanwhile, or pressing it again would share instead
+                WM_LISTEN => unregister_key(),
+                WM_LISTENED => register_key(),
                 _ => {
                     let _ = TranslateMessage(&msg);
                     DispatchMessageW(&msg);
@@ -186,22 +263,71 @@ pub fn start() {
     });
 }
 
+/// A keyboard share key goes through Windows as a hotkey, a mouse one through the mouse hook.
+fn register_key() {
+    unregister_key();
+    let code = KEY_CODE.load(Ordering::Relaxed);
+    if !KEY_ON.load(Ordering::Relaxed) || is_mouse(code) {
+        return;
+    }
+    let modifiers = HOT_KEY_MODIFIERS(KEY_MODIFIERS.load(Ordering::Relaxed)) | MOD_NOREPEAT;
+    if unsafe { RegisterHotKey(None, HOTKEY_ID, modifiers, code) }.is_err() {
+        let key = ShareKey { code, modifiers: KEY_MODIFIERS.load(Ordering::Relaxed) };
+        *PROBLEM.lock().unwrap() = format!("Another app already uses {} as a hotkey", key_label(key));
+    } else {
+        PROBLEM.lock().unwrap().clear();
+    }
+}
+
+fn unregister_key() {
+    unsafe {
+        let _ = UnregisterHotKey(None, HOTKEY_ID);
+    }
+}
+
+fn is_mouse(code: u32) -> bool {
+    [VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2].iter().any(|k| k.0 as u32 == code)
+}
+
+/// The key code of a middle or side button event, and whether it went down.
+fn mouse_button(message: u32, info: &MSLLHOOKSTRUCT) -> Option<(u32, bool)> {
+    let code = match message {
+        WM_MBUTTONDOWN | WM_MBUTTONUP => VK_MBUTTON,
+        WM_XBUTTONDOWN | WM_XBUTTONUP if (info.mouseData >> 16) as u16 == XBUTTON1 => VK_XBUTTON1,
+        WM_XBUTTONDOWN | WM_XBUTTONUP => VK_XBUTTON2,
+        _ => return None,
+    };
+    Some((code.0 as u32, message == WM_MBUTTONDOWN || message == WM_XBUTTONDOWN))
+}
+
 unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    if code == HC_ACTION as i32 && BUTTON_ON.load(Ordering::Relaxed) {
+    if code == HC_ACTION as i32 {
         let info = &*(lparam.0 as *const MSLLHOOKSTRUCT);
-        let button = (info.mouseData >> 16) as u16;
-        let message = wparam.0 as u32;
-        if button == XBUTTON1 && (message == WM_XBUTTONDOWN || message == WM_XBUTTONUP) {
-            if message == WM_XBUTTONDOWN {
-                let _ = PostThreadMessageW(THREAD.load(Ordering::Relaxed), WM_TOGGLE, WPARAM(info.pt.x as usize), LPARAM(info.pt.y as isize));
+        if let Some((button, down)) = mouse_button(wparam.0 as u32, info) {
+            if LISTENING.load(Ordering::Relaxed) {
+                if down {
+                    hear(Some(ShareKey { code: button, modifiers: 0 }));
+                }
+                return LRESULT(1);
             }
-            // swallowed, so the app under the cursor doesn't also go back a page
-            return LRESULT(1);
+            if KEY_ON.load(Ordering::Relaxed) && button == KEY_CODE.load(Ordering::Relaxed) {
+                if down {
+                    let _ = PostThreadMessageW(THREAD.load(Ordering::Relaxed), WM_TOGGLE, WPARAM(info.pt.x as usize), LPARAM(info.pt.y as isize));
+                }
+                // swallowed, so the app under the cursor doesn't also go back a page
+                return LRESULT(1);
+            }
         }
     }
     CallNextHookEx(None, code, wparam, lparam)
 }
 
+/// Ends listening with the new share key, or None when it was cancelled.
+pub fn hear(key: Option<ShareKey>) {
+    *HEARD.lock().unwrap() = key;
+    LISTENING.store(false, Ordering::Relaxed);
+    post(WM_LISTENED);
+}
 
 fn toggle(at: POINT) {
     if SHARING.with(|s| s.borrow().is_some()) {

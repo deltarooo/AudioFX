@@ -80,7 +80,7 @@ const GUIDE: [Section; 9] = [
         title: "Music channel and sharing apps",
         lines: &[
             "The music channel moves chosen apps, like Spotify, onto a spare output. Stream tools can then capture music on its own.",
-            "With sharing on, the mouse back button over any window sends that app's sound to the people you're talking to. A red frame shows what's shared, click the pill at the top to stop.",
+            "With sharing on, the share key over any window (the mouse back button, unless you pick another in Settings) sends that app's sound to the people you're talking to. A red frame shows what's shared, click the pill at the top to stop.",
         ],
     },
     Section {

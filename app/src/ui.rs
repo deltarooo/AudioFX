@@ -249,6 +249,8 @@ pub struct App {
     file_job: Option<std::sync::mpsc::Receiver<files::FileDone>>,
     /// What the last file save or open did, and whether it went wrong.
     file_note: (String, bool),
+    /// Waiting for the key or mouse button that becomes the share key.
+    share_key_wait: bool,
 }
 
 impl App {
@@ -270,6 +272,7 @@ impl App {
             plugin_search: String::new(),
             file_job: None,
             file_note: (String::new(), false),
+            share_key_wait: false,
             shared,
             saved: settings.clone(),
             settings,
@@ -303,6 +306,7 @@ impl App {
             || self.held_db > HEARD_FLOOR
             || self.mic_db.values().any(|&db| db > METER_FLOOR)
             || self.playing.is_some()
+            || self.share_key_wait
             || self.shared.recording.load(Ordering::Relaxed);
         if moving { MOVING_FRAME } else { STILL_FRAME }
     }
@@ -364,8 +368,8 @@ impl App {
         if self.settings.autostart != before.autostart {
             crate::system::set_autostart(self.settings.autostart);
         }
-        if self.settings.share_button != before.share_button {
-            set_share_button(self.settings.share_button);
+        if self.settings.share_button != before.share_button || self.settings.share_key != before.share_key {
+            set_share_key(self.settings.share_button, self.settings.share_key);
         }
         #[cfg(not(windows))]
         if self.settings.main_output() != before.main_output() {
@@ -398,6 +402,7 @@ impl eframe::App for App {
             egui::ScrollArea::vertical().id_salt("sound").auto_shrink([false, false]).show(ui, |ui| self.sound_panel(ui));
         });
         self.overlays(ctx);
+        self.take_share_key(ctx);
         self.commit(&before);
         ctx.request_repaint_after(self.next_frame());
     }
@@ -418,7 +423,7 @@ impl App {
                 self.update_pill(ui);
                 if let Some(app) = sharing() {
                     ui.add_space(8.0);
-                    if share_pill(ui, &app).on_hover_text("The mouse back button shares the app under the cursor. Click to stop.").clicked() {
+                    if share_pill(ui, &app).on_hover_text(format!("{} shares the app under the cursor. Click to stop.", share_key_label(self.settings.share_key))).clicked() {
                         stop_sharing();
                     }
                 }
@@ -446,6 +451,49 @@ impl App {
         pill(ui, &text, color).on_hover_text(hover.join("\n\n"));
     }
 
+    #[cfg(windows)]
+    fn share_key_row(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Share key").size(13.5).color(TEXT));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let text = if self.share_key_wait { "Press a key or mouse button".to_string() } else { share_key_label(self.settings.share_key) };
+                let hover = "Click, then press the key, key combo or mouse button that shares the app under the cursor. Escape cancels.";
+                if ui.button(RichText::new(text).size(12.5)).on_hover_text(hover).clicked() && !self.share_key_wait {
+                    crate::share::listen();
+                    self.share_key_wait = true;
+                }
+            });
+        });
+    }
+
+    #[cfg(windows)]
+    fn take_share_key(&mut self, ctx: &egui::Context) {
+        if self.share_key_wait && crate::share::listening() {
+            let pressed = ctx.input(|i| i.events.iter().find_map(|e| match e {
+                egui::Event::Key { key, physical_key, pressed: true, modifiers, .. } => Some((physical_key.unwrap_or(*key), *modifiers)),
+                _ => None,
+            }));
+            match pressed {
+                Some((egui::Key::Escape, _)) => crate::share::hear(None),
+                Some((key, modifiers)) => {
+                    if let Some(code) = virtual_key(key) {
+                        crate::share::hear(Some(state::ShareKey { code, modifiers: hotkey_modifiers(modifiers) }));
+                    }
+                }
+                None => {}
+            }
+        }
+        if self.share_key_wait && !crate::share::listening() {
+            self.share_key_wait = false;
+            if let Some(key) = crate::share::heard() {
+                self.settings.share_key = key;
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn take_share_key(&mut self, _ctx: &egui::Context) {}
+
     fn settings_menu(&mut self, ui: &mut Ui) {
         let response = menu_icon_button(ui).on_hover_text("Settings");
         let id = ui.make_persistent_id("settings_menu");
@@ -457,7 +505,10 @@ impl App {
             let s = &mut self.settings;
             menu_toggle(ui, START_ON_LOGIN, &mut s.autostart);
             #[cfg(windows)]
-            menu_toggle(ui, "Share apps with the mouse back button", &mut s.share_button);
+            {
+                menu_toggle(ui, "Share apps with a hotkey", &mut s.share_button);
+                self.share_key_row(ui);
+            }
             ui.add_space(4.0);
             if link(ui, "Open the takes folder", TEXT) {
                 crate::system::open_folder(&state::takes_dir());
@@ -1148,8 +1199,61 @@ fn stop_sharing() {
     crate::share::stop()
 }
 #[cfg(windows)]
-fn set_share_button(on: bool) {
-    crate::share::set_button(on)
+fn set_share_key(on: bool, key: state::ShareKey) {
+    crate::share::set_key(on, key)
+}
+/// The Windows key code for a key the window saw. None for keys a hotkey can't use.
+#[cfg(windows)]
+fn virtual_key(key: egui::Key) -> Option<u32> {
+    use egui::Key;
+    let name = key.name();
+    if name.len() == 1 && name.chars().all(|c| c.is_ascii_alphanumeric()) {
+        // letters and digits have their own ASCII code
+        return Some(name.as_bytes()[0] as u32);
+    }
+    if let Some(n) = name.strip_prefix('F').and_then(|n| n.parse::<u32>().ok()).filter(|n| (1..=24).contains(n)) {
+        return Some(0x6F + n);
+    }
+    let code = match key {
+        Key::Space => 0x20,
+        Key::PageUp => 0x21,
+        Key::PageDown => 0x22,
+        Key::End => 0x23,
+        Key::Home => 0x24,
+        Key::ArrowLeft => 0x25,
+        Key::ArrowUp => 0x26,
+        Key::ArrowRight => 0x27,
+        Key::ArrowDown => 0x28,
+        Key::Insert => 0x2D,
+        Key::Delete => 0x2E,
+        Key::Tab => 0x09,
+        Key::Enter => 0x0D,
+        Key::Backspace => 0x08,
+        Key::Semicolon => 0xBA,
+        Key::Equals | Key::Plus => 0xBB,
+        Key::Comma => 0xBC,
+        Key::Minus => 0xBD,
+        Key::Period => 0xBE,
+        Key::Slash => 0xBF,
+        Key::Backtick => 0xC0,
+        Key::OpenBracket => 0xDB,
+        Key::Backslash => 0xDC,
+        Key::CloseBracket => 0xDD,
+        Key::Quote => 0xDE,
+        _ => return None,
+    };
+    Some(code)
+}
+
+/// MOD_ALT, MOD_CONTROL and MOD_SHIFT as RegisterHotKey wants them.
+#[cfg(windows)]
+fn hotkey_modifiers(modifiers: egui::Modifiers) -> u32 {
+    [(modifiers.alt, 1), (modifiers.ctrl, 2), (modifiers.shift, 4)].iter().filter(|(on, _)| *on).fold(0, |all, (_, m)| all | m)
+}
+
+#[cfg(windows)]
+fn share_key_label(key: state::ShareKey) -> String {
+    crate::share::key_label(key)
 }
 #[cfg(windows)]
 fn window_apps() -> Vec<String> {
@@ -1178,7 +1282,11 @@ fn share_problem() -> String {
 #[cfg(not(windows))]
 fn stop_sharing() {}
 #[cfg(not(windows))]
-fn set_share_button(_on: bool) {}
+fn set_share_key(_on: bool, _key: state::ShareKey) {}
+#[cfg(not(windows))]
+fn share_key_label(_key: state::ShareKey) -> String {
+    String::new()
+}
 
 /// "Arctis Nova Pro Wireless" for "Headphones (Arctis Nova Pro Wireless)", but "PL3480WQ" for
 /// "PL3480WQ (NVIDIA High Definition Audio)": the generic driver name would be the same for every monitor.
