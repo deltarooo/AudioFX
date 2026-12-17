@@ -18,6 +18,8 @@ const CATCH_UP_MS: usize = 15;
 // a block is shortened by at most this fraction while catching up, a pitch change nobody hears
 const MAX_SQUEEZE: usize = 20;
 const STEADY_BUFFER_MS: usize = 60;
+// a fast output whose buffer can't hold two 10 ms mic blocks would cut most of each one off
+const FAST_MIN_BUFFER_MS: usize = 20;
 const STEADY_CHANNELS: usize = 2;
 const FORMAT_FLOAT: u16 = 3;
 const SAMPLE_BYTES: usize = 4;
@@ -49,9 +51,13 @@ impl Output {
         Self::open(device_id, rate, true)
     }
 
-    // some drivers turn down the shortest period, the steady way then still works
+    // some drivers turn down the shortest period or give it a tiny buffer, the steady way then still works
     fn open(device_id: &str, rate: usize, fast: bool) -> Result<Self> {
-        Self::try_open(device_id, rate, fast).or_else(|error| if fast { Self::try_open(device_id, rate, false) } else { Err(error) })
+        match Self::try_open(device_id, rate, fast) {
+            Ok(out) if !fast || out.capacity >= rate * FAST_MIN_BUFFER_MS / 1000 => Ok(out),
+            Err(error) if !fast => Err(error),
+            _ => Self::try_open(device_id, rate, false),
+        }
     }
 
     fn try_open(device_id: &str, rate: usize, fast: bool) -> Result<Self> {
