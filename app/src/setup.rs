@@ -88,6 +88,11 @@ mod imp {
         run("curl.exe", &["-sSfL", "-A", "AudioFX", url]).map(|out| String::from_utf8_lossy(&out).into_owned())
     }
 
+    pub fn post_json(url: &str, body: &Path) -> Result<(), String> {
+        let data = format!("@{}", body.display());
+        run("curl.exe", &["-sSfL", "-A", "AudioFX", "-H", "Content-Type: application/json", "--data-binary", &data, url]).map(|_| ())
+    }
+
     /// The highest numbered driver pack the download page links to.
     fn newest_pack() -> String {
         let page = fetch_text(PAGE).unwrap_or_default();
@@ -199,8 +204,13 @@ mod imp {
     pub fn fetch_text(url: &str) -> Result<String, String> {
         curl(&[url.as_ref()]).map(|b| String::from_utf8_lossy(&b).into_owned())
     }
+
+    pub fn post_json(url: &str, body: &std::path::Path) -> Result<(), String> {
+        let data = format!("@{}", body.display());
+        curl(&["-H".as_ref(), "Content-Type: application/json".as_ref(), "--data-binary".as_ref(), data.as_ref(), url.as_ref()]).map(|_| ())
+    }
 }
 
-pub use imp::{download, fetch_text};
+pub use imp::{download, fetch_text, post_json};
 #[cfg(windows)]
 pub use imp::restart_pc;

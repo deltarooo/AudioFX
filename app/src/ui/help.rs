@@ -19,6 +19,7 @@ pub enum Overlay {
     Guide,
     Update,
     Plugins,
+    Report,
 }
 
 struct Section {
@@ -168,7 +169,7 @@ const GUIDE: [Section; 8] = [
     },
 ];
 
-fn primary_button(ui: &mut Ui, text: &str, enabled: bool) -> Response {
+pub(super) fn primary_button(ui: &mut Ui, text: &str, enabled: bool) -> Response {
     let font = FontId::proportional(13.5);
     let width = ui.fonts(|f| f.layout_no_wrap(text.to_string(), font.clone(), BG).size().x) + 36.0;
     let (rect, response) = ui.allocate_exact_size(vec2(width, 34.0), if enabled { Sense::click() } else { Sense::hover() });
@@ -230,7 +231,7 @@ fn step(ui: &mut Ui, number: usize, done: bool, heading: &str, content: impl FnO
     ui.add_space(10.0);
 }
 
-fn note(ui: &mut Ui, text: &str) {
+pub(super) fn note(ui: &mut Ui, text: &str) {
     ui.label(RichText::new(text).size(12.5).color(MUTED));
 }
 
@@ -241,6 +242,7 @@ impl App {
             Some(Overlay::Guide) => modal(ctx, "guide", GUIDE_WIDTH, |ui| self.guide(ui)),
             Some(Overlay::Update) => modal(ctx, "update", UPDATE_WIDTH, |ui| self.update_screen(ui)),
             Some(Overlay::Plugins) => self.plugin_picker(ctx),
+            Some(Overlay::Report) => self.report_screen(ctx),
             None => false,
         };
         if close {

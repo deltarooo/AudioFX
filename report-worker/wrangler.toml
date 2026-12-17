@@ -1,0 +1,12 @@
+name = "audiofx-reports"
+main = "src/index.js"
+compatibility_date = "2026-12-01"
+
+# 3 reports a minute per address, more is someone hammering it
+[[ratelimits]]
+name = "LIMITER"
+namespace_id = "1001"
+simple = { limit = 3, period = 60 }
+
+# reports go as DMs from a bot, set both with npx wrangler secret put:
+# DISCORD_TOKEN, and OWNER_ID for who gets them

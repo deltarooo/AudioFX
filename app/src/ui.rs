@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 mod files;
 mod help;
 mod plugins;
+mod report;
 use help::Overlay;
 use plugins::Tile;
 
@@ -251,6 +252,7 @@ pub struct App {
     file_note: (String, bool),
     /// Waiting for the key or mouse button that becomes the share key.
     share_key_wait: bool,
+    report: report::ReportForm,
 }
 
 impl App {
@@ -273,6 +275,7 @@ impl App {
             file_job: None,
             file_note: (String::new(), false),
             share_key_wait: false,
+            report: report::ReportForm::default(),
             shared,
             saved: settings.clone(),
             settings,
@@ -515,6 +518,10 @@ impl App {
             }
             ui.add_space(4.0);
             self.takes_folder_row(ui);
+            ui.add_space(4.0);
+            if link(ui, "Report a problem", TEXT) {
+                self.open_report();
+            }
             ui.add_space(4.0);
             if link(ui, &format!("Version {}, check for updates", crate::update::current_version()), TEXT) {
                 self.updater.check();

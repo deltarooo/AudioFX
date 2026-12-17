@@ -199,6 +199,7 @@ fn session(shared: &Arc<Shared>) -> Res<()> {
     shared.running.store(true, Ordering::Relaxed);
     let names: Vec<&str> = sources.iter().map(|s| s.name.as_str()).collect();
     shared.set_status(format!("Processing {}", names.join(" + ")));
+    crate::log::line(format!("started with {}", names.join(" + ")));
 
     let mut mix = Vec::with_capacity(BLOCK * MAX_BEHIND_BLOCKS);
     let mut current = seen;
@@ -278,6 +279,8 @@ fn session(shared: &Arc<Shared>) -> Res<()> {
 
 pub fn start(shared: Arc<Shared>) {
     std::thread::spawn(move || {
+        // a missing device fails every second, the log only needs it once
+        let mut last_error = String::new();
         while !shared.quit.load(Ordering::Relaxed) {
             if !shared.settings.lock().unwrap().enabled {
                 shared.running.store(false, Ordering::Relaxed);
@@ -286,6 +289,11 @@ pub fn start(shared: Arc<Shared>) {
                 continue;
             }
             if let Err(error) = session(&shared) {
+                let text = error.to_string();
+                if text != last_error {
+                    crate::log::line(format!("audio problem: {text}"));
+                    last_error = text;
+                }
                 shared.set_status(format!("Audio problem: {error}"));
                 shared.running.store(false, Ordering::Relaxed);
                 std::thread::sleep(Duration::from_secs(1));

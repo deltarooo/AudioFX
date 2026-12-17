@@ -7,6 +7,7 @@ mod cable;
 mod engine;
 mod icon;
 mod install;
+mod log;
 #[cfg(windows)]
 mod music;
 #[cfg(windows)]
@@ -14,6 +15,7 @@ mod output;
 mod plugins;
 #[cfg(not(windows))]
 mod pulse;
+mod report;
 mod setup;
 mod sound_file;
 #[cfg(windows)]
@@ -60,6 +62,8 @@ fn main() {
 
     system::set_app_id();
     state::adopt_old_settings();
+    log::start();
+    log::line(format!("AudioFX {} on {}", update::current_version(), report::system_name()));
     let mut settings = state::Settings::load();
     // the switch shows what Windows will really do, the installer or the user may have changed it
     settings.autostart = system::autostart_enabled();

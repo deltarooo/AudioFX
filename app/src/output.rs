@@ -38,6 +38,17 @@ pub struct Output {
     /// Incoming blocks average out to this many frames, some mics send uneven bursts.
     usual_block: f32,
     block: Vec<f32>,
+    fast: bool,
+    stats: Stats,
+}
+
+/// What an output went through since the log last asked.
+#[derive(Default)]
+struct Stats {
+    longest_queue: usize,
+    skipped: u32,
+    ran_dry: u32,
+    trimmed: usize,
 }
 
 impl Output {
@@ -66,7 +77,8 @@ impl Output {
             let client: IAudioClient3 = all.GetDevice(&HSTRING::from(device_id))?.Activate(CLSCTX_ALL, None)?;
             let format = client.GetMixFormat()?;
             let (mix_rate, bits, channels) = ((*format).nSamplesPerSec as usize, (*format).wBitsPerSample, (*format).nChannels as usize);
-            let opened = if fast && mix_rate == rate && bits == 32 {
+            let fast = fast && mix_rate == rate && bits == 32;
+            let opened = if fast {
                 start_fast(&client, format).map(|period| (period, channels))
             } else {
                 start_steady(&client, rate).map(|period| (period, STEADY_CHANNELS))
@@ -76,13 +88,28 @@ impl Output {
             let render: IAudioRenderClient = client.GetService()?;
             let capacity = client.GetBufferSize()? as usize;
             client.Start()?;
-            Ok(Output { client, render, rate, channels, period, capacity, usual_queue: 0.0, recent_queue: 0.0, usual_block: 0.0, block: Vec::new() })
+            Ok(Output { client, render, rate, channels, period, capacity, usual_queue: 0.0, recent_queue: 0.0, usual_block: 0.0, block: Vec::new(), fast, stats: Stats::default() })
         }
     }
 
     /// How often Windows collects from this output, in milliseconds.
     pub fn period_ms(&self) -> f32 {
         self.period as f32 * 1000.0 / self.rate as f32
+    }
+
+    /// "fast, 2.7 ms period, 22.0 ms buffer", for the log.
+    pub fn describe(&self) -> String {
+        format!("{}, {:.1} ms period, {:.1} ms buffer", if self.fast { "fast" } else { "steady" }, self.period_ms(), self.ms(self.capacity))
+    }
+
+    /// What happened since the last call, for the log.
+    pub fn take_stats(&mut self) -> String {
+        let s = std::mem::take(&mut self.stats);
+        format!("queue up to {:.1} ms, {} blocks skipped, ran dry {} times, {} samples trimmed", self.ms(s.longest_queue), s.skipped, s.ran_dry, s.trimmed)
+    }
+
+    fn ms(&self, frames: usize) -> f32 {
+        frames as f32 * 1000.0 / self.rate as f32
     }
 
     pub fn write(&mut self, mono: &[f32], volume: f32) -> Result<()> {
@@ -96,11 +123,14 @@ impl Output {
         // a short period comes with a small buffer, a block still has to fit on top
         let wanted = (self.period + SPARE_BLOCKS * self.usual_block as usize).min(self.capacity.saturating_sub(mono.len()));
         let queued = unsafe { self.client.GetCurrentPadding()? } as usize;
+        self.stats.longest_queue = self.stats.longest_queue.max(queued);
         if queued > 2 * wanted {
+            self.stats.skipped += 1;
             return Ok(());
         }
         self.block.clear();
         if queued == 0 {
+            self.stats.ran_dry += 1;
             // ran dry, or just opened: start over with the wanted amount waiting
             self.block.resize(wanted, 0.0);
             self.usual_queue = wanted as f32;
@@ -130,6 +160,7 @@ impl Output {
         if extra > (self.rate * CATCH_UP_MS / 1000) as f32 && most > 0 {
             let drop = ((extra / NOTICE_OVER) as usize).clamp(1, most);
             squeeze(&mut self.block, drop);
+            self.stats.trimmed += drop;
             self.recent_queue -= drop as f32;
             self.usual_queue = self.usual_queue.min(self.recent_queue);
             return;
@@ -140,6 +171,7 @@ impl Output {
             let merged = (self.block[last - 1] + self.block[last]) / 2.0;
             self.block.truncate(last);
             self.block[last - 1] = merged;
+            self.stats.trimmed += 1;
             self.usual_queue -= 1.0;
         } else if self.usual_queue < wanted - slack && last > 0 {
             let between = (self.block[last - 1] + self.block[last]) / 2.0;
@@ -198,3 +230,4 @@ mod tests {
         assert!(block.windows(2).all(|w| w[1] - w[0] <= 1.5 && w[1] > w[0]));
     }
 }
+

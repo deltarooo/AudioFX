@@ -6,7 +6,7 @@ use micfx_dsp::{db, Chain};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use wasapi::*;
 use windows::core::w;
 use windows::Win32::System::Threading::AvSetMmThreadCharacteristicsW;
@@ -24,6 +24,7 @@ const CH: usize = 2;
 const CUSHION: usize = RATE / 100;
 // and past this much more the oldest part is dropped, so its delay can't grow
 const SLACK: usize = RATE / 50;
+const HEALTH_EVERY: Duration = Duration::from_secs(10);
 
 /// Puts the device's name in front of an error, so the window says which one failed.
 fn named<T, E: std::fmt::Display>(device: &str, result: Result<T, E>) -> Res<T> {
@@ -259,7 +260,10 @@ fn output_id(name: &str) -> Res<String> {
 fn open_monitors(settings: &Settings) -> Res<Vec<Output>> {
     if settings.outputs.is_empty() {
         let device = get_default_device(&Direction::Render)?;
-        return Ok(vec![named(&device.get_friendlyname()?, Output::open_fast(&device.get_id()?, RATE))?]);
+        let name = device.get_friendlyname()?;
+        let out = named(&name, Output::open_fast(&device.get_id()?, RATE))?;
+        crate::log::line(format!("hear myself on {name} (the default): {}", out.describe()));
+        return Ok(vec![out]);
     }
     let all = DeviceCollection::new(&Direction::Render)?;
     let mut monitors = Vec::new();
@@ -267,7 +271,9 @@ fn open_monitors(settings: &Settings) -> Res<Vec<Output>> {
         let device = device?;
         let name = device.get_friendlyname()?;
         if settings.outputs.iter().any(|o| *o == name) {
-            monitors.push(named(&name, Output::open_fast(&device.get_id()?, RATE))?);
+            let out = named(&name, Output::open_fast(&device.get_id()?, RATE))?;
+            crate::log::line(format!("hear myself on {name}: {}", out.describe()));
+            monitors.push(out);
         }
     }
     Ok(monitors)
@@ -334,6 +340,37 @@ fn open_live_mics(settings: &Settings) -> Res<(Vec<Source>, bool)> {
     Ok((sources, missing))
 }
 
+/// How the audio loop is keeping up, written to the log every HEALTH_EVERY.
+struct Health {
+    since: Instant,
+    slowest: Duration,
+    largest_block: usize,
+}
+
+impl Health {
+    fn new() -> Self {
+        Health { since: Instant::now(), slowest: Duration::ZERO, largest_block: 0 }
+    }
+
+    fn note(&mut self, block: usize, took: Duration) {
+        self.largest_block = self.largest_block.max(block);
+        self.slowest = self.slowest.max(took);
+    }
+
+    fn report_when_due(&mut self, cable: &mut Output, monitors: &mut [Output]) {
+        if self.since.elapsed() < HEALTH_EVERY {
+            return;
+        }
+        let block_ms = self.largest_block as f32 * 1000.0 / RATE as f32;
+        let mut text = format!("mic blocks up to {block_ms:.1} ms, effects took up to {:.2} ms; cable: {}", self.slowest.as_secs_f32() * 1000.0, cable.take_stats());
+        for (i, out) in monitors.iter_mut().enumerate() {
+            text += &format!("; hear myself {}: {}", i + 1, out.take_stats());
+        }
+        crate::log::line(text);
+        *self = Health::new();
+    }
+}
+
 fn peak(block: &[f32]) -> f32 {
     block.iter().fold(0.0f32, |m, v| m.max(v.abs()))
 }
@@ -352,6 +389,7 @@ fn session(shared: &Arc<Shared>) -> Res<()> {
     }
 
     let mut cable = named("VB-Cable", Output::open_steady(&output_id(CABLE_PLAYBACK)?, RATE))?;
+    crate::log::line(format!("cable: {}", cable.describe()));
     let mut monitors = if settings.monitor { open_monitors(&settings)? } else { Vec::new() };
     let mut monitor_volume = db(settings.monitor_volume);
 
@@ -363,6 +401,8 @@ fn session(shared: &Arc<Shared>) -> Res<()> {
     let monitor_label = monitors.first().map(|out| format!(", hear myself every {:.1} ms", out.period_ms())).unwrap_or_default();
     let labels: Vec<&str> = sources.iter().map(|s| s.label.as_str()).collect();
     shared.set_status(format!("Processing {}{monitor_label}", labels.join(" + ")));
+    crate::log::line(format!("started with {}", labels.join(" + ")));
+    let mut health = Health::new();
 
     let mut lead = Vec::with_capacity(RATE / 50);
     let mut scratch = Vec::with_capacity(RATE / 50);
@@ -381,6 +421,7 @@ fn session(shared: &Arc<Shared>) -> Res<()> {
             let s = shared.settings.lock().unwrap().clone();
             // a missing mic may have been plugged in, the window bumps the version when devices change
             if !s.enabled || s.live_mics != settings.live_mics || missing || s.monitor != settings.monitor || (s.monitor && s.outputs != settings.outputs) {
+                crate::log::line("settings or devices changed, reopening");
                 return Ok(());
             }
             for source in &mut sources {
@@ -399,12 +440,14 @@ fn session(shared: &Arc<Shared>) -> Res<()> {
             }
         }
         if sources.iter().any(|s| s.mic.wants_reset()) {
+            crate::log::line("the ASIO driver asked to be reopened");
             return Ok(());
         }
         if !sources[0].mic.read(&mut lead)? {
             continue;
         }
         let n = lead.len();
+        let work_started = Instant::now();
         mix.clear();
         mix.resize(n, 0.0);
         for (i, source) in sources.iter_mut().enumerate() {
@@ -435,10 +478,12 @@ fn session(shared: &Arc<Shared>) -> Res<()> {
         to_cable.clear();
         to_cable.extend_from_slice(&mix);
         crate::share::mix_into(&mut to_cable);
+        health.note(n, work_started.elapsed());
         cable.write(&to_cable, 1.0)?;
         for out in &mut monitors {
             out.write(&mix, monitor_volume)?;
         }
+        health.report_when_due(&mut cable, &mut monitors);
 
         let want = shared.recording.load(Ordering::Relaxed);
         if want && recorder.is_none() {
@@ -459,6 +504,8 @@ pub fn start(shared: Arc<Shared>) {
         // without this a game or a build takes the processor for longer than the outputs have sound waiting
         let mut task = 0;
         let _ = unsafe { AvSetMmThreadCharacteristicsW(w!("Pro Audio"), &mut task) };
+        // a missing device fails every second, the log only needs it once
+        let mut last_error = String::new();
         while !shared.quit.load(Ordering::Relaxed) {
             if !shared.settings.lock().unwrap().enabled {
                 shared.running.store(false, Ordering::Relaxed);
@@ -468,6 +515,11 @@ pub fn start(shared: Arc<Shared>) {
             }
             if let Err(error) = session(&shared) {
                 // a device was unplugged or is busy, try again shortly
+                let text = error.to_string();
+                if text != last_error {
+                    crate::log::line(format!("audio problem: {text}"));
+                    last_error = text;
+                }
                 shared.set_status(format!("Audio problem: {error}"));
                 shared.running.store(false, Ordering::Relaxed);
                 std::thread::sleep(Duration::from_secs(1));
